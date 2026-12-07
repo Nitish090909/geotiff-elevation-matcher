@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"></head><body>
+<script>
+// Minimal Streamlit component. The map page is written into this document so it runs
+// on the app's real origin (MapLibre's web workers reject pages with a "null" origin,
+// which is what st.components.v1.html gives).
+function send(type, data) {
+  window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, data || {}), "*");
+}
+window.addEventListener("message", function (e) {
+  var d = e.data;
+  if (!d || d.type !== "streamlit:render" || window.__kmlDone) return;
+  window.__kmlDone = true;
+  send("streamlit:setFrameHeight", {height: d.args.height || 760});
+  document.open(); document.write(d.args.html); document.close();
+});
+send("streamlit:componentReady", {apiVersion: 1});
+</script>
+</body></html>

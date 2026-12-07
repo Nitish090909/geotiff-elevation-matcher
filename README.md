@@ -22,6 +22,7 @@ A Python-based geospatial application for working with GeoTIFF elevation data, s
 - Turn each KML layer on or off, adjust opacity, and show or hide point labels (for example chainages).
 - **Contour lines**: auto spacing by zoom or a fixed 10 / 20 / 50 / 100 m interval. Every line is labelled with its elevation and major lines are drawn thicker; hover a line to see its elevation. *Contours come from public ~30 m AWS Terrain Tiles, not from your GeoTIFF.*
 - Click a shape for its name and folder; the coordinates under the cursor are shown.
+- **Measure distance**: press 📏 Start and click points P1, P2, … to see each segment length, the distance along the path from P1 and the straight-line distance from P1.
 - Download the map as a standalone HTML file.
 - Run it locally without Streamlit: `python view_kml.py path/to/file.kml`
 

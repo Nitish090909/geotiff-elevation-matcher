@@ -203,6 +203,11 @@ HTML = r"""<!DOCTYPE html>
   .sw{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:middle;margin-right:4px}
   #status{position:absolute;bottom:30px;left:50%;transform:translateX(-50%);background:#000c;color:#fff;
           padding:8px 14px;border-radius:6px;z-index:3}
+  .btn{font-size:12px;padding:2px 7px;cursor:pointer;border:1px solid #bbb;border-radius:4px;background:#f6f6f6}
+  .btn.on{background:#00bcd4;color:#fff;border-color:#0097a7}
+  #mout table{border-collapse:collapse;margin-top:4px} #mout td,#mout th{padding:1px 5px;border-bottom:1px solid #eee;text-align:right}
+  .mlbl{background:#00bcd4;color:#fff;font:600 11px system-ui;padding:1px 5px;border-radius:3px;white-space:nowrap;pointer-events:none;
+        box-shadow:0 1px 3px #0007}
   .lbl{color:#fff;font:600 11px system-ui;text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;pointer-events:none}
   .lbl::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;background:#ffeb3b;
                margin-right:3px;border:1px solid #000}
@@ -221,12 +226,16 @@ HTML = r"""<!DOCTYPE html>
     <option value="50">50 m</option><option value="100">100 m</option></select></label>
   <div id="cinfo" style="margin-left:18px;color:#555;font-size:12px"></div>
   <hr><b>Layers</b><div id="layers"></div>
+  <hr><b>Measure distance</b><br>
+  <button id="mbtn" class="btn">📏 Start</button> <button id="mundo" class="btn">Undo</button> <button id="mclear" class="btn">Clear</button>
+  <div id="mout" style="font-size:12px;color:#444;margin-top:4px">Press Start, then click points on the map (P1, P2, …). Double-click or Esc to finish.</div>
   <hr><label><input type="checkbox" id="pts" checked> Point labels</label>
   <label>Opacity <input type="range" id="op" min="0" max="1" step="0.05" value="0.85"></label>
 </div>
 <div id="status">Loading KML data…</div>
 <script>
 async function loadData() { __LOADER__ }
+let measuring = false;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const esri = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
 // Contours generated in the browser from free AWS Terrain (DEM) tiles
@@ -300,11 +309,12 @@ map.on('zoomend', contourInfo); map.on('load', contourInfo);
 // Hover any contour -> elevation tooltip
 const cPop = new maplibregl.Popup({closeButton:false, closeOnClick:false, offset:8});
 map.on('mousemove', 'contour-line', e => {
+  if (measuring) { cPop.remove(); return; }
   const p = e.features[0].properties;
   map.getCanvas().style.cursor = 'crosshair';
   cPop.setLngLat(e.lngLat).setHTML(`<b>${p.ele} m</b> ${p.level ? '(major)' : '(minor)'}`).addTo(map);
 });
-map.on('mouseleave', 'contour-line', () => { map.getCanvas().style.cursor=''; cPop.remove(); });
+map.on('mouseleave', 'contour-line', () => { if (!measuring) map.getCanvas().style.cursor=''; cPop.remove(); });
 document.getElementById('refs').onchange = e => ['refs','roads'].forEach(l =>
   map.setLayoutProperty(l,'visibility', e.target.checked ? 'visible':'none'));
 
@@ -317,7 +327,8 @@ map.on('load', async () => {
   map.addLayer({id:'kml-fill', type:'fill', source:'kml', filter:['==',['get','kind'],'poly'],
     paint:{'fill-color':['get','fill'], 'fill-opacity':0.85}});
   map.addLayer({id:'kml-line', type:'line', source:'kml', filter:['==',['get','kind'],'line'],
-    paint:{'line-color':['get','line'], 'line-width':['get','width'], 'line-opacity':0.85}});
+    paint:{'line-color':['get','line'], 'line-opacity':0.9,
+           'line-width':['interpolate',['linear'],['zoom'], 10,['max',['get','width'],1.5], 16,['max',['*',['get','width'],2],3]]}});
 
   // Point labels as HTML markers (no font server needed)
   const markers = data.features.filter(f => f.properties.kind==='point').map(f => {
@@ -358,13 +369,57 @@ map.on('load', async () => {
   // Click info
   ['kml-fill','kml-line'].forEach(l => {
     map.on('click', l, e => {
+      if (measuring) return;
       const p = e.features[0].properties;
       new maplibregl.Popup().setLngLat(e.lngLat).setHTML(
         `<b>${esc(p.name)}</b><br><small>${esc(p.folder)}</small>${p.description?'<hr>'+p.description:''}`).addTo(map);
     });
-    map.on('mouseenter', l, () => map.getCanvas().style.cursor='pointer');
-    map.on('mouseleave', l, () => map.getCanvas().style.cursor='');
+    map.on('mouseenter', l, () => { if (!measuring) map.getCanvas().style.cursor='pointer'; });
+    map.on('mouseleave', l, () => { if (!measuring) map.getCanvas().style.cursor=''; });
   });
+  // ---------- Distance measurement ----------
+  const mPts = [], mMarks = [];
+  map.addSource('measure', {type:'geojson', data:{type:'FeatureCollection', features:[]}});
+  map.addLayer({id:'measure-line', type:'line', source:'measure', filter:['==',['geometry-type'],'LineString'],
+    paint:{'line-color':'#00e5ff', 'line-width':3, 'line-dasharray':[2,1]}});
+  map.addLayer({id:'measure-pt', type:'circle', source:'measure', filter:['==',['geometry-type'],'Point'],
+    paint:{'circle-radius':5, 'circle-color':'#00e5ff', 'circle-stroke-color':'#000', 'circle-stroke-width':1.5}});
+  const hav = (a, b) => { const R = 6371008.8, r = Math.PI/180, dLat = (b[1]-a[1])*r, dLon = (b[0]-a[0])*r;
+    const h = Math.sin(dLat/2)**2 + Math.cos(a[1]*r)*Math.cos(b[1]*r)*Math.sin(dLon/2)**2;
+    return 2*R*Math.asin(Math.min(1, Math.sqrt(h))); };
+  const fmt = m => m >= 1000 ? (m/1000).toFixed(3) + ' km' : m.toFixed(1) + ' m';
+  const mOut = document.getElementById('mout'), mBtn = document.getElementById('mbtn');
+  function mRedraw() {
+    const feats = mPts.map(p => ({type:'Feature', geometry:{type:'Point', coordinates:p}}));
+    if (mPts.length > 1) feats.push({type:'Feature', geometry:{type:'LineString', coordinates:mPts}});
+    map.getSource('measure').setData({type:'FeatureCollection', features:feats});
+    mMarks.splice(0).forEach(m => m.remove());
+    let along = 0, rows = '';
+    mPts.forEach((p, i) => {
+      const seg = i ? hav(mPts[i-1], p) : 0; along += seg;
+      const direct = i ? hav(mPts[0], p) : 0;
+      const el = document.createElement('div'); el.className = 'mlbl';
+      el.textContent = i ? `P${i+1} · ${fmt(along)}` : 'P1';
+      mMarks.push(new maplibregl.Marker({element:el, anchor:'bottom', offset:[0,-8]}).setLngLat(p).addTo(map));
+      if (i) rows += `<tr><td>P${i}→P${i+1}</td><td>${fmt(seg)}</td><td>${fmt(along)}</td><td>${fmt(direct)}</td></tr>`;
+    });
+    mOut.innerHTML = mPts.length < 2
+      ? (measuring ? `Click the map to add points (${mPts.length} so far).` : 'Press Start, then click points on the map (P1, P2, …). Double-click or Esc to finish.')
+      : `<b>Total along path: ${fmt(along)}</b><br>Straight P1 → P${mPts.length}: ${fmt(hav(mPts[0], mPts[mPts.length-1]))}` +
+        `<table><tr><th>Segment</th><th>Length</th><th>From P1 (path)</th><th>From P1 (straight)</th></tr>${rows}</table>`;
+  }
+  function mSet(on) {
+    measuring = on; mBtn.classList.toggle('on', on); mBtn.textContent = on ? '✔ Finish' : '📏 Start';
+    map.getCanvas().style.cursor = on ? 'crosshair' : '';
+    on ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable(); mRedraw();
+  }
+  mBtn.onclick = () => mSet(!measuring);
+  document.getElementById('mundo').onclick = () => { mPts.pop(); mRedraw(); };
+  document.getElementById('mclear').onclick = () => { mPts.length = 0; mRedraw(); };
+  map.on('click', e => { if (measuring) { mPts.push([e.lngLat.lng, e.lngLat.lat]); mRedraw(); } });
+  map.on('dblclick', e => { if (measuring) { e.preventDefault(); mSet(false); } });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && measuring) mSet(false); });
+
   // Show coordinates under cursor
   const coord = document.createElement('div');
   coord.style.cssText='position:absolute;bottom:4px;right:200px;background:#fffc;padding:2px 6px;font:12px monospace;border-radius:3px';

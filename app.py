@@ -35,6 +35,12 @@ def dataframe_for_display(df: pd.DataFrame) -> pd.DataFrame:
 
 st.set_page_config(page_title="GeoTIFF Elevation Viewer", page_icon="🗺️", layout="wide")
 
+import os
+import streamlit.components.v1 as components
+
+_kml_map_component = components.declare_component(
+    "kml_map", path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "kml_component"))
+
 tool = st.sidebar.radio("Tool", ["GeoTIFF Elevation Matcher", "KML Satellite Viewer"], key="tool_choice")
 
 
@@ -44,7 +50,8 @@ def kml_viewer_page(kml_bytes, title):
     from view_kml import kml_to_geojson, build_html, get_lookat, summarize
     geojson = kml_to_geojson(kml_bytes)
     lon, lat = get_lookat(kml_bytes)
-    return build_html(geojson, title, lon, lat), summarize(geojson)
+    html = build_html(geojson, title, lon, lat)
+    return html, summarize(geojson), hashlib.sha256(kml_bytes).hexdigest()[:16]
 
 
 if tool == "KML Satellite Viewer":
@@ -57,7 +64,7 @@ if tool == "KML Satellite Viewer":
         st.stop()
     with st.spinner(f"Converting {kml_upload.name} ({kml_upload.size / 1e6:.1f} MB) — large files can take a minute…"):
         try:
-            page, counts = kml_viewer_page(kml_upload.getvalue(), kml_upload.name)
+            page, counts, digest = kml_viewer_page(kml_upload.getvalue(), kml_upload.name)
         except Exception as exc:
             st.error(f"Could not read this KML/KMZ: {exc}")
             st.stop()
@@ -66,10 +73,11 @@ if tool == "KML Satellite Viewer":
     c2.metric("Lines", f"{counts['linestrings']:,}")
     c3.metric("Points / labels", f"{counts['point']:,}")
     c4.metric("Layers", f"{counts['poly'] + counts['line']:,}")
-    st.components.v1.html(page, height=760, scrolling=False)
+    _kml_map_component(html=page, height=760, key=f"kml_map_{digest}", default=None)
     st.caption("Panel on the map: switch Satellite / Street map, toggle place names, each KML layer, point labels, "
-               "opacity, and contour lines (auto or fixed 10/20/50/100 m interval, every line labelled, hover for "
-               "elevation). Contours come from public ~30 m terrain data (AWS Terrain Tiles), not from your GeoTIFF. "
+               "opacity, contour lines (auto or fixed 10/20/50/100 m interval, every line labelled, hover for "
+               "elevation) and a distance tool (📏 Start, click P1, P2, … to get each segment, the path length from P1 "
+               "and the straight-line distance from P1). Contours come from public ~30 m terrain data (AWS Terrain Tiles), not from your GeoTIFF. "
                "Imagery © Esri, Maxar, Earthstar Geographics.")
     st.download_button("Download this map as a standalone HTML file", page.encode("utf-8"),
                        file_name=kml_upload.name.rsplit(".", 1)[0] + "_map.html", mime="text/html")
