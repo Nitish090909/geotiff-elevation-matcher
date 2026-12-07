@@ -77,7 +77,7 @@ if tool == "KML Satellite Viewer":
     st.caption("Panel on the map: switch Satellite / Street map, toggle place names, each KML layer, point labels, "
                "opacity, contour lines (auto or fixed 10/20/50/100 m interval, every line labelled, hover for "
                "elevation) and a distance tool (📏 Start, click P1, P2, … to get each segment, the path length from P1 "
-               "and the straight-line distance from P1). Contours come from public ~30 m terrain data (AWS Terrain Tiles), not from your GeoTIFF. "
+               "and the straight-line distance from P1, plus an elevation profile chart with ascent/descent, slope and CSV export). Contours come from public ~30 m terrain data (AWS Terrain Tiles), not from your GeoTIFF. "
                "Imagery © Esri, Maxar, Earthstar Geographics.")
     st.download_button("Download this map as a standalone HTML file", page.encode("utf-8"),
                        file_name=kml_upload.name.rsplit(".", 1)[0] + "_map.html", mime="text/html")

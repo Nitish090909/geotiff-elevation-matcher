@@ -201,6 +201,11 @@ HTML = r"""<!DOCTYPE html>
   #panel h3{margin:0 0 6px;font-size:14px} #panel label{display:block;margin:3px 0;cursor:pointer}
   #panel hr{border:0;border-top:1px solid #ddd;margin:8px 0}
   .sw{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:middle;margin-right:4px}
+  #prof{position:absolute;left:330px;right:60px;bottom:34px;z-index:2;background:#fffffff2;border-radius:8px;
+        box-shadow:0 2px 10px #0004;display:none;font:12px system-ui;padding:6px 10px 4px}
+  #prof .hd{display:flex;gap:14px;align-items:center;flex-wrap:wrap} #prof .hd b{font-size:13px}
+  #prof .x{margin-left:auto;cursor:pointer;border:0;background:none;font-size:16px}
+  #prof svg{width:100%;height:175px;display:block} #prof .note{color:#888;font-size:11px;font-weight:400} #prof .st{color:#333} #prof .st span{margin-right:10px}
   #status{position:absolute;bottom:30px;left:50%;transform:translateX(-50%);background:#000c;color:#fff;
           padding:8px 14px;border-radius:6px;z-index:3}
   .btn{font-size:12px;padding:2px 7px;cursor:pointer;border:1px solid #bbb;border-radius:4px;background:#f6f6f6}
@@ -232,11 +237,39 @@ HTML = r"""<!DOCTYPE html>
   <hr><label><input type="checkbox" id="pts" checked> Point labels</label>
   <label>Opacity <input type="range" id="op" min="0" max="1" step="0.05" value="0.85"></label>
 </div>
+<div id="prof"><div class="hd"><b>Elevation profile <span class="note">(public ~30 m terrain data)</span></b>
+  <button class="btn" id="pcsv">CSV</button><button class="x" id="pclose" title="Hide">✕</button></div>
+  <div class="st" id="pstat">Loading elevation…</div>
+  <svg id="psvg"></svg></div>
 <div id="status">Loading KML data…</div>
 <script>
 async function loadData() { __LOADER__ }
 let measuring = false;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// ---------- Elevation sampling from public Terrarium DEM tiles ----------
+const DEM_Z = 14, demTiles = new Map();
+function demTile(x, y) {
+  const k = x + '/' + y;
+  if (!demTiles.has(k)) demTiles.set(k, (async () => {
+    const r = await fetch(`https://elevation-tiles-prod.s3.amazonaws.com/terrarium/${DEM_Z}/${x}/${y}.png`);
+    const bmp = await createImageBitmap(await r.blob());
+    const c = new OffscreenCanvas(256, 256), g = c.getContext('2d'); g.drawImage(bmp, 0, 0);
+    return g.getImageData(0, 0, 256, 256).data;
+  })());
+  return demTiles.get(k);
+}
+async function demPx(px, py) {          // global pixel coords at DEM_Z
+  const d = await demTile(Math.floor(px / 256), Math.floor(py / 256));
+  const i = ((py % 256) * 256 + (px % 256)) * 4;
+  return d[i] * 256 + d[i + 1] + d[i + 2] / 256 - 32768;
+}
+async function elevAt(lng, lat) {      // bilinear interpolation
+  const n = 256 * 2 ** DEM_Z, s = Math.sin(lat * Math.PI / 180);
+  const fx = (lng + 180) / 360 * n - 0.5, fy = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n - 0.5;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), dx = fx - x0, dy = fy - y0;
+  const [a, b, c, d] = await Promise.all([demPx(x0, y0), demPx(x0 + 1, y0), demPx(x0, y0 + 1), demPx(x0 + 1, y0 + 1)]);
+  return a * (1 - dx) * (1 - dy) + b * dx * (1 - dy) + c * (1 - dx) * dy + d * dx * dy;
+}
 const esri = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
 // Contours generated in the browser from free AWS Terrain (DEM) tiles
 const dem = new mlcontour.DemSource({
@@ -407,7 +440,97 @@ map.on('load', async () => {
       ? (measuring ? `Click the map to add points (${mPts.length} so far).` : 'Press Start, then click points on the map (P1, P2, …). Double-click or Esc to finish.')
       : `<b>Total along path: ${fmt(along)}</b><br>Straight P1 → P${mPts.length}: ${fmt(hav(mPts[0], mPts[mPts.length-1]))}` +
         `<table><tr><th>Segment</th><th>Length</th><th>From P1 (path)</th><th>From P1 (straight)</th></tr>${rows}</table>`;
+    updateProfile();
   }
+
+  // ---------- Elevation profile chart ----------
+  const prof = document.getElementById('prof'), psvg = document.getElementById('psvg'), pstat = document.getElementById('pstat');
+  let profData = [], profJob = 0, profClosed = false;
+  const hoverMk = new maplibregl.Marker({color:'#ff4081', scale:0.6});
+  document.getElementById('pclose').onclick = () => { profClosed = true; prof.style.display = 'none'; hoverMk.remove(); };
+  document.getElementById('pcsv').onclick = () => {
+    const csv = 'distance_m,longitude,latitude,elevation_m\n' +
+      profData.map(r => [r.d.toFixed(2), r.lng.toFixed(7), r.lat.toFixed(7), r.e.toFixed(2)].join(',')).join('\n');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv'}));
+    a.download = 'elevation_profile.csv'; a.click();
+  };
+  async function updateProfile() {
+    if (mPts.length < 2) { prof.style.display = 'none'; hoverMk.remove(); profData = []; profClosed = false; return; }
+    if (profClosed) return;
+    prof.style.left = (document.getElementById('panel').offsetWidth + 22) + 'px';
+    prof.style.display = 'block'; pstat.textContent = 'Loading elevation…';
+    const job = ++profJob;
+    // sample points along the path (vertices included)
+    const segs = []; let total = 0;
+    for (let i = 1; i < mPts.length; i++) { const L = hav(mPts[i-1], mPts[i]); segs.push(L); total += L; }
+    const N = Math.min(400, Math.max(60, Math.round(total / 5)));
+    const samples = [], vtx = [0];
+    let acc = 0;
+    segs.forEach((L, i) => {
+      const a = mPts[i], b = mPts[i+1], k = Math.max(1, Math.round(N * L / total));
+      for (let j = (i ? 1 : 0); j <= k; j++) {
+        const t = j / k; samples.push({d: acc + L * t, lng: a[0] + (b[0]-a[0]) * t, lat: a[1] + (b[1]-a[1]) * t});
+      }
+      acc += L; vtx.push(acc);
+    });
+    let elev;
+    try { elev = await Promise.all(samples.map(p => elevAt(p.lng, p.lat))); }
+    catch (err) { if (job === profJob) pstat.textContent = 'Could not load elevation data: ' + err.message; return; }
+    if (job !== profJob) return;                    // a newer path replaced this one
+    samples.forEach((p, i) => p.e = elev[i]);
+    profData = samples;
+    drawProfile(samples, vtx, total);
+  }
+  function drawProfile(S, vtx, total) {
+    const W = psvg.clientWidth || 800, H = 175, L = 52, R = 12, T = 10, B = 24;
+    const es = S.map(p => p.e), lo = Math.min(...es), hi = Math.max(...es);
+    const pad = Math.max(5, (hi - lo) * 0.1), y0 = lo - pad, y1 = hi + pad;
+    const X = d => L + (W - L - R) * d / total, Y = e => T + (H - T - B) * (1 - (e - y0) / (y1 - y0));
+    let up = 0, down = 0;
+    for (let i = 1; i < es.length; i++) { const dd = es[i] - es[i-1]; dd > 0 ? up += dd : down -= dd; }
+    // slope over >= 30 m windows (the DEM is ~30 m, so shorter steps only show noise)
+    let maxSlope = 0;
+    for (let i = 0, j = 0; i < S.length; i++) {
+      while (j < S.length && S[j].d - S[i].d < 30) j++;
+      if (j >= S.length) break;
+      maxSlope = Math.max(maxSlope, Math.abs(S[j].e - S[i].e) / (S[j].d - S[i].d) * 100);
+    }
+    pstat.innerHTML = `<span>Length <b>${fmt(total)}</b></span><span>Start <b>${es[0].toFixed(1)} m</b></span>` +
+      `<span>End <b>${es[es.length-1].toFixed(1)} m</b></span><span>Min <b>${lo.toFixed(1)} m</b></span><span>Max <b>${hi.toFixed(1)} m</b></span>` +
+      `<span>Ascent <b style="color:#2e7d32">+${up.toFixed(1)} m</b></span><span>Descent <b style="color:#c62828">−${down.toFixed(1)} m</b></span>` +
+      `<span>Net <b>${(es[es.length-1]-es[0]).toFixed(1)} m</b></span>` +
+      (total >= 30 ? `<span>Max slope <b>${maxSlope.toFixed(1)} %</b> (${(Math.atan(maxSlope/100)*180/Math.PI).toFixed(1)}°)</span>` : '') +
+      '';
+    const path = S.map((p, i) => (i ? 'L' : 'M') + X(p.d).toFixed(1) + ',' + Y(p.e).toFixed(1)).join('');
+    let g = '';
+    const step = (() => { const r = (y1 - y0) / 4, m = 10 ** Math.floor(Math.log10(r)); return [1,2,5,10].map(k => k*m).find(v => v >= r) || r; })();
+    for (let v = Math.ceil(y0 / step) * step; v <= y1; v += step)
+      g += `<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#e3e3e3"/><text x="${L-5}" y="${Y(v)+4}" text-anchor="end" fill="#666">${Math.round(v)}</text>`;
+    const dstep = (() => { const r = total / 6, m = 10 ** Math.floor(Math.log10(r)); return [1,2,5,10].map(k => k*m).find(v => v >= r) || r; })();
+    for (let d = 0; d <= total + 1e-6; d += dstep)
+      g += `<text x="${X(d)}" y="${H-6}" text-anchor="middle" fill="#666">${d >= 1000 ? (d/1000).toFixed(d % 1000 ? 1 : 0) + ' km' : Math.round(d) + ' m'}</text>`;
+    vtx.forEach((d, i) => g += `<line x1="${X(d)}" x2="${X(d)}" y1="${T}" y2="${H-B}" stroke="#00bcd4" stroke-dasharray="3,3"/>` +
+      `<text x="${i === vtx.length-1 ? X(d)-3 : X(d)+3}" y="${T+10}" text-anchor="${i === vtx.length-1 ? 'end' : 'start'}" fill="#0097a7" font-weight="600">P${i+1}</text>`);
+    psvg.innerHTML = g +
+      `<path d="${path}L${X(total)},${H-B}L${L},${H-B}Z" fill="#8d6e63" fill-opacity="0.25"/>` +
+      `<path d="${path}" fill="none" stroke="#6d4c41" stroke-width="2"/>` +
+      `<text x="12" y="${(H-B)/2}" transform="rotate(-90 12 ${(H-B)/2})" text-anchor="middle" fill="#666">Elevation (m)</text>` +
+      `<line id="phl" y1="${T}" y2="${H-B}" stroke="#ff4081" visibility="hidden"/><circle id="phc" r="4" fill="#ff4081" visibility="hidden"/>` +
+      `<text id="pht" fill="#000" font-weight="600" visibility="hidden"></text>`;
+    psvg.onmousemove = ev => {
+      const r = psvg.getBoundingClientRect(), d = (ev.clientX - r.left - L) / (W - L - R) * total;
+      if (d < 0 || d > total) return;
+      let best = S[0]; for (const p of S) if (Math.abs(p.d - d) < Math.abs(best.d - d)) best = p;
+      const hl = psvg.querySelector('#phl'), hc = psvg.querySelector('#phc'), ht = psvg.querySelector('#pht');
+      hl.setAttribute('x1', X(best.d)); hl.setAttribute('x2', X(best.d)); hc.setAttribute('cx', X(best.d)); hc.setAttribute('cy', Y(best.e));
+      ht.setAttribute('x', Math.min(X(best.d) + 6, W - 150)); ht.setAttribute('y', Math.max(Y(best.e) - 8, T + 22));
+      ht.textContent = `${best.e.toFixed(1)} m  @ ${fmt(best.d)}`;
+      [hl, hc, ht].forEach(e => e.setAttribute('visibility', 'visible'));
+      hoverMk.setLngLat([best.lng, best.lat]).addTo(map);
+    };
+    psvg.onmouseleave = () => { psvg.querySelectorAll('#phl,#phc,#pht').forEach(e => e.setAttribute('visibility','hidden')); hoverMk.remove(); };
+  }
+  window.addEventListener('resize', () => { if (profData.length && prof.style.display === 'block') updateProfile(); });
   function mSet(on) {
     measuring = on; mBtn.classList.toggle('on', on); mBtn.textContent = on ? '✔ Finish' : '📏 Start';
     map.getCanvas().style.cursor = on ? 'crosshair' : '';
@@ -415,7 +538,7 @@ map.on('load', async () => {
   }
   mBtn.onclick = () => mSet(!measuring);
   document.getElementById('mundo').onclick = () => { mPts.pop(); mRedraw(); };
-  document.getElementById('mclear').onclick = () => { mPts.length = 0; mRedraw(); };
+  document.getElementById('mclear').onclick = () => { mPts.length = 0; profClosed = false; mRedraw(); };
   map.on('click', e => { if (measuring) { mPts.push([e.lngLat.lng, e.lngLat.lat]); mRedraw(); } });
   map.on('dblclick', e => { if (measuring) { e.preventDefault(); mSet(false); } });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && measuring) mSet(false); });
