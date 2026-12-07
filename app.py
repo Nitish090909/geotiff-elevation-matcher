@@ -34,6 +34,47 @@ def dataframe_for_display(df: pd.DataFrame) -> pd.DataFrame:
 
 
 st.set_page_config(page_title="GeoTIFF Elevation Viewer", page_icon="🗺️", layout="wide")
+
+tool = st.sidebar.radio("Tool", ["GeoTIFF Elevation Matcher", "KML Satellite Viewer"], key="tool_choice")
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def kml_viewer_page(kml_bytes, title):
+    """Convert an uploaded KML/KMZ into a self-contained satellite map page."""
+    from view_kml import kml_to_geojson, build_html, get_lookat, summarize
+    geojson = kml_to_geojson(kml_bytes)
+    lon, lat = get_lookat(kml_bytes)
+    return build_html(geojson, title, lon, lat), summarize(geojson)
+
+
+if tool == "KML Satellite Viewer":
+    st.title("🛰️ KML Satellite Viewer")
+    st.caption("Upload a KML or KMZ (up to 200 MB) to view it on satellite imagery, with layer toggles, "
+               "point labels and terrain contour lines.")
+    kml_upload = st.file_uploader("Upload KML / KMZ", type=["kml", "kmz"], key="kml_viewer_upload")
+    if kml_upload is None:
+        st.info("Choose a .kml or .kmz file. Large CAD exports (hundreds of thousands of shapes) are supported.")
+        st.stop()
+    with st.spinner(f"Converting {kml_upload.name} ({kml_upload.size / 1e6:.1f} MB) — large files can take a minute…"):
+        try:
+            page, counts = kml_viewer_page(kml_upload.getvalue(), kml_upload.name)
+        except Exception as exc:
+            st.error(f"Could not read this KML/KMZ: {exc}")
+            st.stop()
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Polygons", f"{counts['polygons']:,}")
+    c2.metric("Lines", f"{counts['linestrings']:,}")
+    c3.metric("Points / labels", f"{counts['point']:,}")
+    c4.metric("Layers", f"{counts['poly'] + counts['line']:,}")
+    st.components.v1.html(page, height=760, scrolling=False)
+    st.caption("Panel on the map: switch Satellite / Street map, toggle place names, each KML layer, point labels, "
+               "opacity, and contour lines (auto or fixed 10/20/50/100 m interval, every line labelled, hover for "
+               "elevation). Contours come from public ~30 m terrain data (AWS Terrain Tiles), not from your GeoTIFF. "
+               "Imagery © Esri, Maxar, Earthstar Geographics.")
+    st.download_button("Download this map as a standalone HTML file", page.encode("utf-8"),
+                       file_name=kml_upload.name.rsplit(".", 1)[0] + "_map.html", mime="text/html")
+    st.stop()
+
 st.title("🗺️ GeoTIFF Elevation Viewer")
 st.caption("View a GeoTIFF and sample its elevation values at latitude/longitude points from a CSV.")
 

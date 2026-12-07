@@ -1,0 +1,4 @@
+[server]
+# Allow KML/KMZ and GeoTIFF uploads up to 200 MB
+maxUploadSize = 200
+maxMessageSize = 300
