@@ -236,6 +236,9 @@ HTML = r"""<!DOCTYPE html>
   <hr><b>Find points by distance</b>
   <form id="dform" style="margin:4px 0;display:flex;gap:4px"><input id="dq" type="search" placeholder="🔍 e.g. 6, 7, 8, 17"
     aria-label="Distances to find" style="flex:1;min-width:120px;padding:3px 6px"><select id="dunit" aria-label="Unit"><option value="km">km</option><option value="m">m</option></select><button class="btn">Find</button></form>
+  <label>Measure <select id="dmode"><option value="line">Straight line</option><option value="curve">Along KML curve / line</option></select></label>
+  <div id="cbox" style="display:none"><label>Curve <select id="dcurve" style="max-width:230px"></select></label>
+  <label>Curve within <input id="dsnap" type="number" min="1" step="any" value="50" style="width:60px"> m of a point</label></div>
   <label>Tolerance ± <input id="dtol" type="number" min="0" step="any" value="50" style="width:60px"> m</label>
   <button id="sbtn" class="btn">📍 Select points</button> <button id="sundo" class="btn">Undo</button> <button id="sclear" class="btn">Clear</button>
   <label><input type="checkbox" id="donly"> Only between selected points</label>
@@ -243,12 +246,13 @@ HTML = r"""<!DOCTYPE html>
   <button id="dkml" class="btn" disabled title="Selected points and ticked results; lines are included only when Polyline is on">⬇ Download KML</button>
   <div id="sout" style="font-size:12px;color:#444"></div>
   <div id="dout" style="font-size:12px;color:#444;margin-top:4px"></div>
-  <hr><b>Layers</b><div id="layers"></div>
+  <hr><b>Layers</b> <button id="lall" class="btn">All</button> <button id="lnone" class="btn">None</button>
+  <button id="lkml" class="btn" style="margin-top:4px" title="The file holds only the ticked layers">⬇ Download ticked layers (KML)</button>
+  <label><input type="checkbox" id="pts" checked> Points / labels</label><div id="layers"></div>
   <hr><b>Measure distance</b><br>
   <button id="mbtn" class="btn">📏 Start</button> <button id="mundo" class="btn">Undo</button> <button id="mclear" class="btn">Clear</button>
   <div id="mout" style="font-size:12px;color:#444;margin-top:4px">Press Start, then click points on the map (P1, P2, …). Double-click or Esc to finish.</div>
-  <hr><label><input type="checkbox" id="pts" checked> Point labels</label>
-  <label>Opacity <input type="range" id="op" min="0" max="1" step="0.05" value="0.85"></label>
+  <hr><label>Opacity <input type="range" id="op" min="0" max="1" step="0.05" value="0.85"></label>
 </div>
 <div id="prof"><div class="hd"><b>Elevation profile <span class="note">(public ~30 m terrain data)</span></b>
   <button class="btn" id="pcsv">CSV</button><button class="x" id="pclose" title="Hide">✕</button></div>
@@ -401,6 +405,32 @@ map.on('load', async () => {
     lab.querySelector('input').onchange = e => { e.target.checked ? hidden.delete(f.id) : hidden.add(f.id); applyFilter(); };
     box.appendChild(lab);
   });
+  const layerInputs = [...box.querySelectorAll('input')], ptsBox = document.getElementById('pts');
+  const setAll = on => { layerInputs.forEach(i => i.checked = on); hidden.clear();
+    if (!on) data.features.forEach(f => { if (f.properties.kind !== 'point') hidden.add(f.id); });
+    applyFilter(); ptsBox.checked = on; ptsBox.onchange({target: ptsBox}); };
+  document.getElementById('lall').onclick = () => setAll(true);
+  document.getElementById('lnone').onclick = () => setAll(false);
+  document.getElementById('lkml').onclick = () => {        // KML with only what is ticked
+    const x = t => esc(String(t ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ''));
+    const col = (h, o = 1) => Math.round(o*255).toString(16).padStart(2, '0') + h.slice(5,7) + h.slice(3,5) + h.slice(1,3);
+    const cs = l => '<coordinates>' + l.map(c => c[0] + ',' + c[1] + ',0').join(' ') + '</coordinates>';
+    const ring = l => '<LinearRing>' + cs(l) + '</LinearRing>';
+    const geom = g => g.type === 'Point' ? `<Point>${cs([g.coordinates])}</Point>` : '<MultiGeometry>' + g.coordinates.map(c => g.type === 'MultiLineString'
+      ? `<LineString><tessellate>1</tessellate>${cs(c)}</LineString>`
+      : `<Polygon><outerBoundaryIs>${ring(c[0])}</outerBoundaryIs>${c.slice(1).map(h => `<innerBoundaryIs>${ring(h)}</innerBoundaryIs>`).join('')}</Polygon>`).join('') + '</MultiGeometry>';
+    const folders = new Map();
+    data.features.forEach(f => { const q = f.properties; if (q.kind === 'point' ? !ptsBox.checked : hidden.has(f.id)) return;
+      if (!folders.has(q.folder)) folders.set(q.folder, []);
+      folders.get(q.folder).push(`<Placemark><name>${x(q.name)}</name>${q.description ? `<description>${x(q.description)}</description>` : ''}` +
+        `<Style><LineStyle><color>${col(q.line)}</color><width>${q.width}</width></LineStyle><PolyStyle><color>${col(q.fill, q.fillOpacity)}</color></PolyStyle></Style>${geom(f.geometry)}</Placemark>\n`); });
+    if (!folders.size) { alert('Tick at least one layer first.'); return; }
+    const out = ['<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Selected layers</name>\n'];
+    folders.forEach((items, name) => { out.push(`<Folder><name>${x(name || 'Layers')}</name>\n`); for (const i of items) out.push(i); out.push('</Folder>\n'); });
+    out.push('</Document></kml>');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(out, {type:'application/vnd.google-earth.kml+xml'}));
+    a.download = 'selected_layers.kml'; a.click();
+  };
   document.getElementById('op').oninput = e => {
     map.setPaintProperty('kml-fill','fill-opacity', +e.target.value);
     map.setPaintProperty('kml-line','line-opacity', +e.target.value);
@@ -567,7 +597,7 @@ map.on('load', async () => {
   markers.forEach((m, i) => m.getElement().dataset.i = i);
   const sel = [], COLORS = ['#ff4081','#ffea00','#76ff03','#ff9100','#b388ff','#40c4ff'];
   const MAX_PAIRS = 2000, MAX_ROWS = 200;
-  let pairs = [], customNo = 0, drawFound = () => [];
+  let pairs = [], marks = [], customNo = 0, drawFound = () => [];
   const off = new Set(), pairKey = p => Math.min(p.a.id, p.b.id) + '|' + Math.max(p.a.id, p.b.id);   // results the user unticked
   const onPairs = () => pairs.filter(p => !off.has(pairKey(p)));
   const kmlBtn = () => { $('dkml').disabled = !sel.length && !onPairs().length; };
@@ -580,13 +610,20 @@ map.on('load', async () => {
     paint:{'line-color':['get','col'], 'line-width':1.5, 'line-dasharray':[3,2]}});
   map.addLayer({id:'found-pt', type:'circle', source:'found', filter:['==',['get','t'],'pt'],
     paint:{'circle-radius':6, 'circle-color':['get','col'], 'circle-stroke-color':'#000', 'circle-stroke-width':1.5}});
-  map.addLayer({id:'found-label', type:'symbol', source:'found', filter:['!=',['get','t'],'pt'],
+  map.addLayer({id:'found-label', type:'symbol', source:'found', filter:['in',['get','t'],['literal',['pair','ring']]],
     layout:{'symbol-placement':'line-center', 'text-field':['get','txt'], 'text-size':12, 'text-font':['Noto Sans Regular']},
     paint:{'text-color':'#fff', 'text-halo-color':'#000', 'text-halo-width':1.5}});
   map.addLayer({id:'sel-line', type:'line', source:'sel', filter:['==',['geometry-type'],'LineString'],
     paint:{'line-color':'#fff', 'line-width':3}});
   map.addLayer({id:'sel-pt', type:'circle', source:'sel', filter:['==',['geometry-type'],'Point'],
     paint:{'circle-radius':8, 'circle-color':'#fff', 'circle-stroke-color':'#d50000', 'circle-stroke-width':3}});
+  map.addSource('hi', {type:'geojson', data:none});
+  map.addLayer({id:'hi-line', type:'line', source:'hi', paint:{'line-color':'#fff', 'line-width':6, 'line-opacity':0.85}}, 'found-pt');
+  map.addLayer({id:'mark-pt', type:'circle', source:'found', filter:['==',['get','t'],'mark'],
+    paint:{'circle-radius':7, 'circle-color':'#fff', 'circle-stroke-color':['get','col'], 'circle-stroke-width':4}});
+  map.addLayer({id:'mark-label', type:'symbol', source:'found', filter:['==',['get','t'],'mark'],
+    layout:{'text-field':['get','txt'], 'text-size':12, 'text-font':['Noto Sans Regular'], 'text-anchor':'top', 'text-offset':[0,0.9]},
+    paint:{'text-color':'#fff', 'text-halo-color':'#000', 'text-halo-width':1.5}});
   const feat = (type, coordinates, properties) => ({type:'Feature', properties, geometry:{type, coordinates}});
   const showBox = cs => { const bb = new maplibregl.LngLatBounds(); cs.forEach(c => bb.extend(c));
     map.fitBounds(bb, {padding:{top:60, bottom:60, right:60, left:$('panel').offsetWidth + 40}, maxZoom:17}); };
@@ -603,24 +640,100 @@ map.on('load', async () => {
     const out = [...q.matchAll(/(\d+\.?\d*|\.\d+)\s*(km|m)?/gi)].map(m => +m[1] * ((m[2] || $('dunit').value).toLowerCase() === 'm' ? 1 : 1000));
     return [...new Set(out)].filter(d => d > 0 && d < 5e6);
   }
-  const pathLen = cs => cs.reduce((t, c, i) => i ? t + hav(cs[i-1], c) : 0, 0);
+  // ---------- Curves: line pieces of one KML shape joined end to end, with the distance s along them ----------
+  const planar = c0 => { const kx = 111320*Math.cos(c0[1]*Math.PI/180); return c => [(c[0]-c0[0])*kx, (c[1]-c0[1])*110800]; };
+  function simplify(c, tol) {             // Douglas-Peucker; returns the indices to keep
+    const q = c.map(planar(c[0])), keep = new Set([0, c.length-1]), todo = [[0, c.length-1]];
+    while (todo.length) { const [i, j] = todo.pop(), dx = q[j][0]-q[i][0], dy = q[j][1]-q[i][1], L = dx*dx + dy*dy; let far = tol, at = -1;
+      for (let k = i+1; k < j; k++) { const ux = q[k][0]-q[i][0], uy = q[k][1]-q[i][1], t = L ? Math.max(0, Math.min(1, (ux*dx + uy*dy)/L)) : 0;
+        const e = Math.hypot(ux - t*dx, uy - t*dy); if (e > far) { far = e; at = k; } }
+      if (at > 0) { keep.add(at); todo.push([i, at], [at, j]); } }
+    return [...keep].sort((a, b) => a - b);
+  }
+  function joinParts(parts) {             // join pieces whose ends meet (up to 1 m apart): closest end first, straight on at a junction
+    const xy = planar(parts[0][0]), seen = new Set(), ends = new Map(), used = new Set();
+    parts = parts.filter(l => { const k = [l[0].join(), l[l.length-1].join()].sort().join('|') + '|' + l.length; return seen.has(k) ? false : seen.add(k); });
+    parts.forEach((l, i) => [0, 1].forEach(e => { const q = xy(e ? l[l.length-1] : l[0]), k = Math.floor(q[0]) + ',' + Math.floor(q[1]);
+      if (!ends.has(k)) ends.set(k, []); ends.get(k).push({i, e, q}); }));
+    const near = c => { const q = xy(c), x = Math.floor(q[0]), y = Math.floor(q[1]), out = [];
+      for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (const n of ends.get((x+a) + ',' + (y+b)) || [])
+        { const d = Math.hypot(n.q[0]-q[0], n.q[1]-q[1]);
+          if (!used.has(n.i) && d <= 1) out.push({...n, d}); }
+      const min = Math.min(...out.map(n => n.d)); return out.filter(n => n.d <= min + 0.03); };
+    const grow = c => { for (;;) {
+      const u = xy(c[c.length-2]), v = xy(c[c.length-1]); const cand = near(c[c.length-1]); let best = null, bc = cand.length > 1 ? -0.9 : -2;
+      for (const n of cand) { const l = n.e ? parts[n.i].slice().reverse() : parts[n.i], a = xy(l[0]), b = xy(l[1]);
+        const d = [v[0]-u[0], v[1]-u[1]], f = [b[0]-a[0], b[1]-a[1]], m = Math.hypot(...d)*Math.hypot(...f), cos = m ? (d[0]*f[0] + d[1]*f[1])/m : 1;
+        if (cos > bc) { bc = cos; best = {i:n.i, l}; } }
+      if (!best) return c;
+      used.add(best.i); for (const pt of best.l) c.push(pt); } };
+    const out = [];
+    parts.forEach((l, i) => { if (used.has(i)) return; used.add(i); out.push(grow(grow(l.slice()).reverse())); });
+    return out;
+  }
+  let curves = null;
+  const getCurves = () => curves || (curves = data.features.filter(f => f.properties.kind === 'line').flatMap(f =>
+    joinParts(f.geometry.coordinates).map(raw => {
+      const c = raw.filter((p, i) => !i || p[0] !== raw[i-1][0] || p[1] !== raw[i-1][1]), s = [0], b = [1e9, 1e9, -1e9, -1e9];
+      c.forEach((p, i) => { if (i) s.push(s[i-1] + hav(c[i-1], p)); b[0] = Math.min(b[0], p[0]); b[1] = Math.min(b[1], p[1]); b[2] = Math.max(b[2], p[0]); b[3] = Math.max(b[3], p[1]); });
+      const keep = c.length > 1 ? simplify(c, 0.3) : [0], len = s[s.length-1];
+      return {c, s, b, len, closed: len > 3 && hav(c[0], c[c.length-1]) <= 1, g: keep.map(i => c[i]), gs: keep.map(i => s[i]),
+              name: [f.properties.name, f.properties.folder.split(' / ').pop()].filter(Boolean).join(' · ') || 'Line'}; }))
+    .filter(ch => ch.len > 1).map((ch, i) => Object.assign(ch, {i})));
+  const snapM = () => Math.max(0.1, +$('dsnap').value || 50);
+  function onCurves(p) {                  // where p sits on each nearby curve: [{ch, s, off}], closest first
+    const m = snapM(); if (p.snap === m) return p.on;
+    const xy = planar(p.c), dy = m/110000, dx = dy/Math.cos(p.c[1]*Math.PI/180), out = [];
+    for (const ch of getCurves()) {
+      const b = ch.b; if (p.c[0] < b[0]-dx || p.c[0] > b[2]+dx || p.c[1] < b[1]-dy || p.c[1] > b[3]+dy) continue;
+      let off = m, s = -1, a = xy(ch.c[0]);
+      for (let i = 1; i < ch.c.length; i++) { const e = xy(ch.c[i]), ux = e[0]-a[0], uy = e[1]-a[1], L = ux*ux + uy*uy;
+        const t = L ? Math.max(0, Math.min(1, -(a[0]*ux + a[1]*uy)/L)) : 0, d = Math.hypot(a[0] + t*ux, a[1] + t*uy);
+        if (d < off) { off = d; s = ch.s[i-1] + t*(ch.s[i] - ch.s[i-1]); } a = e; }
+      if (s >= 0) out.push({ch, s, off, p});
+    }
+    p.snap = m; return p.on = out.sort((x, y) => x.off - y.off);
+  }
+  const curveMode = () => $('dmode').value === 'curve';
+  const usable = p => { const v = $('dcurve').value; return onCurves(p).filter(o => v === '' || o.ch.i === +v); };
+  const alongD = (ch, s, t) => { const d = Math.abs(s - t); return ch.closed ? Math.min(d, ch.len - d) : d; };
+  function pointAt(ch, s) { let lo = 0, hi = ch.s.length-1; while (hi - lo > 1) { const m = (lo+hi) >> 1; ch.s[m] <= s ? lo = m : hi = m; }
+    const t = Math.max(0, Math.min(1, (s - ch.s[lo]) / (ch.s[hi] - ch.s[lo] || 1))), a = ch.c[lo], b = ch.c[hi];
+    return [+(a[0] + (b[0]-a[0])*t).toFixed(7), +(a[1] + (b[1]-a[1])*t).toFixed(7)]; }
+  function section(ch, s, t) {            // the piece of the curve from s to t (the short way round a closed curve)
+    if (s > t) return section(ch, t, s).reverse();
+    const cutOut = (u, v) => [pointAt(ch, u), ...ch.g.filter((_, i) => ch.gs[i] > u && ch.gs[i] < v), pointAt(ch, v)];
+    return ch.closed && t - s > ch.len/2 ? [...cutOut(t, ch.len), ...cutOut(0, s)].reverse() : cutOut(s, t);
+  }
+  function link(a, b) {                   // distance and shape between two points in the chosen measuring mode
+    if (curveMode()) { let best = null;
+      for (const x of usable(a)) for (const y of usable(b)) if (x.ch === y.ch && (!best || x.off + y.off < best.off))
+        best = {off: x.off + y.off, d: alongD(x.ch, x.s, y.s), ch: x.ch, sa: x.s, sb: y.s};
+      if (best) return best; }
+    return {d: hav(a.c, b.c)};
+  }
+  const shape = (a, b, l) => l.ch ? section(l.ch, l.sa, l.sb) : [a.c, b.c];
+  function selPath() { const cs = sel.length ? [sel[0].c] : []; let d = 0;
+    for (let i = 1; i < sel.length; i++) { const l = link(sel[i-1], sel[i]); d += l.d; if (l.ch && i === 1) cs.length = 0; for (const c of shape(sel[i-1], sel[i], l)) if (!cs.length || c.join() !== cs[cs.length-1].join()) cs.push(c); }
+    return {cs, d}; }
   function selRedraw() {
-    const path = sel.map(p => p.c), sf = sel.map(p => feat('Point', p.c, {}));
-    if (path.length > 1 && $('dline').checked) sf.push(feat('LineString', path, {}));
+    const path = selPath(), sf = sel.map(p => feat('Point', p.c, {}));
+    if (sel.length > 1 && $('dline').checked) sf.push(feat('LineString', path.cs, {}));
     map.getSource('sel').setData({type:'FeatureCollection', features:sf});
     let rows = '', n = 0;
-    for (let i = 0; i < sel.length; i++) for (let j = i+1; j < sel.length; j++) if (n++ < MAX_ROWS)
-      rows += `<tr><td>${esc(sel[i].name)} → ${esc(sel[j].name)}</td><td><b>${fmt(hav(sel[i].c, sel[j].c))}</b></td></tr>`;
+    for (let i = 0; i < sel.length; i++) for (let j = i+1; j < sel.length; j++) if (n++ < MAX_ROWS) { const l = link(sel[i], sel[j]);
+      rows += `<tr><td>${esc(sel[i].name)} → ${esc(sel[j].name)}</td><td><b>${fmt(l.d)}</b>${curveMode() ? (l.ch ? `<br><small>straight ${fmt(hav(sel[i].c, sel[j].c))}</small>` : '<br><small>straight (not on one curve)</small>') : ''}</td></tr>`; }
     $('sout').innerHTML = !sel.length
       ? (picking ? 'Click KML points, or anywhere on the map. Click a selected point again to remove it.' : '')
       : `<b>${sel.length} selected:</b> ${sel.slice(0, 20).map(p => esc(p.name)).join(', ')}${sel.length > 20 ? ' …' : ''}` +
-        (path.length > 1 && $('dline').checked ? `<br>Polyline length: <b>${fmt(pathLen(path))}</b>` : '') +
+        (sel.length > 1 && $('dline').checked ? `<br>Polyline length: <b>${fmt(path.d)}</b>` : '') +
         (n ? `<div class="scr"><table>${rows}</table></div>` : '') + (n > MAX_ROWS ? `Showing ${MAX_ROWS} of ${n} distances.` : '');
     find(false);
   }
   function find(zoom) {
     const q = $('dq').value.trim(), ds = parseDistances(q), tol = Math.max(0, +$('dtol').value || 0), only = $('donly').checked;
-    pairs = []; if (zoom) off.clear();
+    pairs = []; marks = []; if (zoom) off.clear();
+    map.getSource('hi').setData(none);
     const draw = fs => map.getSource('found').setData({type:'FeatureCollection', features:fs});
     if (!ds.length) { drawFound = () => { draw([]); return []; }; drawFound(); kmlBtn(); $('dout').innerHTML = q ? 'Type a distance such as <b>6 km</b> or <b>6, 7, 8, 17</b>.' : ''; return; }
     const selIds = new Set(sel.map(p => p.id)), extra = sel.filter(p => p.id < 0);
@@ -628,13 +741,29 @@ map.on('load', async () => {
     all.sort((a, b) => a.c[1] - b.c[1]);
     const lim = Math.max(...ds) + tol, dLat = lim / 110500, count = ds.map(() => 0);
     const byError = (a, b) => Math.abs(a.d - ds[a.k]) - Math.abs(b.d - ds[b.k]);
-    for (let i = 0; i < all.length; i++) for (let j = i+1; j < all.length; j++) {
+    const match = d => { let k = -1; ds.forEach((t, n) => { const e = Math.abs(d - t); if (e <= tol && (k < 0 || e < Math.abs(d - ds[k]))) k = n; }); return k; };
+    if (curveMode()) {
+      const by = new Map(), best = new Map();
+      all.forEach(p => usable(p).forEach(o => { if (!by.has(o.ch)) by.set(o.ch, []); by.get(o.ch).push(o); }));
+      by.forEach((os, ch) => { os.sort((x, y) => x.s - y.s);
+        for (let i = 0; i < os.length; i++) for (let j = i+1; j < os.length; j++) { let x = os[i], y = os[j];
+          if (!ch.closed && y.s - x.s > lim) break;
+          if (sel.length && !selIds.has(x.p.id) && !selIds.has(y.p.id)) continue;
+          const d = alongD(ch, x.s, y.s), k = match(d); if (k < 0) continue;
+          if (selIds.has(y.p.id) && !selIds.has(x.p.id)) [x, y] = [y, x];
+          const q = {a:x.p, b:y.p, d, k, ch, sa:x.s, sb:y.s, off:x.off + y.off}, key = pairKey(q), old = best.get(key);
+          if (!old || q.off < old.off) best.set(key, q); } });
+      pairs = [...best.values()]; pairs.forEach(p => count[p.k]++);
+      sel.slice(0, 20).forEach(p => ds.forEach((d, k) => usable(p).slice(0, 3).forEach(o => [-d, d].forEach(e => {   // the exact spot on the curve
+        const t = o.ch.closed ? ((o.s + e) % o.ch.len + o.ch.len) % o.ch.len : o.s + e;
+        if (t >= 0 && t <= o.ch.len && d <= o.ch.len) marks.push({name:`${fmt(d)} from ${p.name}`, c:pointAt(o.ch, t), k}); }))));
+    } else for (let i = 0; i < all.length; i++) for (let j = i+1; j < all.length; j++) {
       const a = all[i], b = all[j];
       if (b.c[1] - a.c[1] > dLat) break;                       // sorted by latitude: the rest are farther
       if (sel.length && !selIds.has(a.id) && !selIds.has(b.id)) continue;
       const d = hav(a.c, b.c);
       if (d > lim) continue;
-      let k = -1; ds.forEach((t, n) => { const e = Math.abs(d - t); if (e <= tol && (k < 0 || e < Math.abs(d - ds[k]))) k = n; });
+      const k = match(d);
       if (k < 0) continue;
       count[k]++;
       pairs.push(selIds.has(b.id) && !selIds.has(a.id) ? {a:b, b:a, d, k} : {a, b, d, k});
@@ -643,15 +772,27 @@ map.on('load', async () => {
     pairs = pairs.sort(byError).slice(0, MAX_PAIRS).sort((x, y) => x.k - y.k || byError(x, y));
     const col = k => COLORS[k % COLORS.length];
     drawFound = () => { const fs = [];
-    sel.slice(0, 20).forEach(p => ds.forEach((d, k) => fs.push(feat('LineString', ringAt(p.c, d), {t:'ring', col:col(k), txt:fmt(d)}))));
-    onPairs().forEach(p => { if ($('dline').checked) fs.push(feat('LineString', [p.a.c, p.b.c], {t:'pair', col:col(p.k), txt:fmt(p.d)}));
+    if (!curveMode()) sel.slice(0, 20).forEach(p => ds.forEach((d, k) => fs.push(feat('LineString', ringAt(p.c, d), {t:'ring', col:col(k), txt:fmt(d)}))));
+    if (curveMode() && $('dline').checked) {          // overlapping sections of a curve are drawn once
+      const groups = new Map();
+      onPairs().forEach(p => { const key = p.k + '|' + p.ch.i; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(p); });
+      groups.forEach(ps => { const ch = ps[0].ch, line = (u, v, txt) => fs.push(feat('LineString', section(ch, u, v), {t:'pair', col:col(ps[0].k), txt}));
+        if (ch.closed) { ps.forEach(p => line(p.sa, p.sb, fmt(p.d))); return; }
+        const iv = ps.map(p => [Math.min(p.sa, p.sb), Math.max(p.sa, p.sb), fmt(p.d)]).sort((x, y) => x[0] - y[0]); let cur = iv[0];
+        iv.slice(1).forEach(v => { if (v[0] <= cur[1]) cur = [cur[0], Math.max(cur[1], v[1]), '']; else { line(...cur); cur = v; } }); line(...cur); });
+    }
+    marks.forEach(m => fs.push(feat('Point', m.c, {t:'mark', col:col(m.k), txt:m.name})));
+    onPairs().forEach(p => { if (!p.ch && $('dline').checked) fs.push(feat('LineString', [p.a.c, p.b.c], {t:'pair', col:col(p.k), txt:fmt(p.d)}));
       fs.push(feat('Point', p.a.c, {t:'pt', col:col(p.k)}), feat('Point', p.b.c, {t:'pt', col:col(p.k)})); });
     draw(fs); kmlBtn(); return fs; };
     const fs = drawFound(), total = count.reduce((x, y) => x + y, 0);
     let h = ds.map((d, k) => `<div><span class="sw" style="background:${col(k)}"></span><b>${fmt(d)}</b>: ${count[k]} pair${count[k] === 1 ? '' : 's'}</div>`).join('');
-    if (sel.length) h += '<div>Dashed circles are the exact distance from each selected point.</div>';
+    h += `<div>Measured ${curveMode() ? 'along the KML curve' : 'in a straight line'}.</div>`;
+    if (sel.length) h += curveMode() ? `<div>${marks.length ? 'White dots are the exact spots on the curve.' : 'The curve does not reach that far from the selected points.'}</div>`
+      : '<div>Dashed circles are the exact distance from each selected point.</div>';
     if (all.length < 2) h += only ? '<div>Select at least 2 points.</div>'
       : '<div>This file has too few KML points to compare. Use “Select points” and click the map.</div>';
+    else if (!total && curveMode()) h += '<div>No matching points on the curve. Try a larger tolerance, a larger “Curve within”, or Straight line.</div>';
     else if (!total) h += '<div>No matching points. Try a larger tolerance.</div>';
     if (pairs.length) h += `<div class="scr"><table><tr><th></th><th>From</th><th>To</th><th>Distance</th></tr>` +
       pairs.slice(0, MAX_ROWS).map((p, i) => `<tr data-i="${i}" title="Click to zoom to this pair"><td><input type="checkbox" title="Show and export this pair"${off.has(pairKey(p)) ? '' : ' checked'}></td><td><span class="sw" style="background:${col(p.k)}"></span>${esc(p.a.name)}</td>` +
@@ -662,7 +803,8 @@ map.on('load', async () => {
     $('dout').querySelectorAll('tr[data-i]').forEach(tr => {
       const p = pairs[+tr.dataset.i], cb = tr.querySelector('input');
       cb.onchange = () => { cb.checked ? off.delete(pairKey(p)) : off.add(pairKey(p)); drawFound(); };
-      tr.onclick = e => { if (!cb.closest('td').contains(e.target)) showBox([p.a.c, p.b.c]); };
+      tr.onclick = e => { if (cb.closest('td').contains(e.target)) return;
+        const cs = shape(p.a, p.b, p); map.getSource('hi').setData(feat('LineString', cs, {})); showBox([...cs, p.a.c, p.b.c]); };
     });
     if (pairs.length) $('dcsv').onclick = () => {
       const t = s => { s = String(s); return '"' + (/^[=+\-@]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"'; };
@@ -678,25 +820,38 @@ map.on('load', async () => {
     const kc = h => 'ff' + h.slice(5,7) + h.slice(3,5) + h.slice(1,3), at = c => c[0] + ',' + c[1] + ',0';      // KML colours are aabbggrr
     const style = (id, h) => `<Style id="${id}"><IconStyle><color>${kc(h)}</color></IconStyle><LineStyle><color>${kc(h)}</color><width>3</width></LineStyle></Style>`;
     const pt = (p, st) => `<Placemark><name>${x(p.name)}</name><styleUrl>#${st}</styleUrl><Point><coordinates>${at(p.c)}</coordinates></Point></Placemark>`;
-    const ln = (name, cs, st) => `<Placemark><name>${x(name)}</name><description>Length: ${fmt(pathLen(cs))}</description><styleUrl>#${st}</styleUrl>` +
+    const ln = (name, cs, st, d) => `<Placemark><name>${x(name)}</name><description>Length: ${fmt(d)}</description><styleUrl>#${st}</styleUrl>` +
       `<LineString><tessellate>1</tessellate><coordinates>${cs.map(at).join(' ')}</coordinates></LineString></Placemark>`;
     const folder = (name, items) => `<Folder><name>${x(name)}</name>\n${items.join('\n')}\n</Folder>\n`;
     const ds = parseDistances($('dq').value), on = onPairs();
     let body = style('sel', '#ffffff') + COLORS.map((c, i) => style('c' + i, c)).join('') + '\n';
     if (sel.length) body += folder('Selected points', [...sel.map(p => pt(p, 'sel')),
-      ...(lines && sel.length > 1 ? [ln('Selected polyline', sel.map(p => p.c), 'sel')] : [])]);
+      ...(lines && sel.length > 1 ? [ln('Selected polyline', selPath().cs, 'sel', selPath().d)] : [])]);
     ds.forEach((d, k) => { const ps = on.filter(p => p.k === k), st = 'c' + k % COLORS.length;
-      if (!ps.length) return;
+      const ms = marks.filter(m => m.k === k);
+      if (!ps.length && !ms.length) return;
       const uniq = new Map(ps.flatMap(p => [[p.a.id, p.a], [p.b.id, p.b]]));
-      body += folder('Distance ' + fmt(d), [...[...uniq.values()].map(p => pt(p, st)),
-        ...(lines ? ps.map(p => ln(`${p.a.name} → ${p.b.name} (${fmt(p.d)})`, [p.a.c, p.b.c], st)) : [])]); });
+      body += folder('Distance ' + fmt(d), [...[...uniq.values(), ...ms].map(p => pt(p, st)),
+        ...(lines ? ps.map(p => ln(`${p.a.name} → ${p.b.name} (${fmt(p.d)})`, shape(p.a, p.b, p), st, p.d)) : [])]); });
     return `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Points by distance</name>\n${body}</Document></kml>`;
   }
   $('dkml').onclick = () => {
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([buildKml()], {type:'application/vnd.google-earth.kml+xml'}));
     a.download = $('dline').checked ? 'points_with_polylines.kml' : 'points_only.kml'; a.click();
   };
-  $('dline').onchange = selRedraw;
+  $('dline').onchange = $('dcurve').onchange = selRedraw;
+  function listCurves() {                 // fill the curve list; returns how many curves carry 2+ KML points
+    const n = new Map(); kmlPts.forEach(p => onCurves(p).forEach(o => n.set(o.ch, (n.get(o.ch) || 0) + 1)));
+    const top = [...n].filter(x => x[1] > 1).sort((a, b) => b[1] - a[1] || b[0].len - a[0].len), was = $('dcurve').value;
+    $('dcurve').innerHTML = '<option value="">All curves</option>' + top.slice(0, 50).map(([ch, k]) =>
+      `<option value="${ch.i}">${esc(ch.name)} (${fmt(ch.len)}, ${k} points)</option>`).join('');
+    if (top.slice(0, 50).some(x => String(x[0].i) === was)) $('dcurve').value = was;
+    return top.length;
+  }
+  $('dmode').onchange = () => { $('cbox').style.display = curveMode() ? '' : 'none'; if (curveMode()) listCurves(); selRedraw(); };
+  $('dsnap').onchange = () => { listCurves(); selRedraw(); };
+  if (!data.features.some(f => f.properties.kind === 'line')) $('dmode').options[1].disabled = true;
+  else if (kmlPts.length && listCurves()) { $('dmode').value = 'curve'; $('cbox').style.display = ''; }   // points on a curve: measure along it
   function pSet(on) {
     picking = on; $('sbtn').classList.toggle('on', on); $('sbtn').textContent = on ? '✔ Done' : '📍 Select points';
     map.getContainer().classList.toggle('pick', on);
