@@ -25,6 +25,7 @@ A Python-based geospatial application for working with GeoTIFF elevation data, s
 - **Measure distance**: press 📏 Start and click points P1, P2, … to see each segment length, the distance along the path from P1 and the straight-line distance from P1.
 - **Select points**: press 📍 Select points and click KML points (or anywhere on the map) to list the distance between every selected pair.
 - **Find points by distance**: choose km or m and type `6`, or several at once such as `6, 7, 8, 17`, to highlight every pair of KML points that far apart (± an adjustable tolerance, 50 m by default). With points selected, it searches from those points and draws circles at the exact distance. Click a result to zoom to it, or download the list as CSV.
+- **Polyline on / off and KML export**: join the selected points in order and show lines between matching pairs, untick any result you do not want, then press ⬇ Download KML. The file holds the selected points and ticked results, with lines only when Polyline is on.
 - **Elevation profile** of the measured path: chart with P1, P2, … markers, start/end/min/max elevation, total ascent and descent, net change and maximum slope. Hover the chart to see the spot on the map, and download the profile as CSV. *Uses public ~30 m terrain data.*
 - Download the map as a standalone HTML file.
 - Run it locally without Streamlit: `python view_kml.py path/to/file.kml`

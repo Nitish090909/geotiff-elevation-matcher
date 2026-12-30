@@ -239,6 +239,8 @@ HTML = r"""<!DOCTYPE html>
   <label>Tolerance ± <input id="dtol" type="number" min="0" step="any" value="50" style="width:60px"> m</label>
   <button id="sbtn" class="btn">📍 Select points</button> <button id="sundo" class="btn">Undo</button> <button id="sclear" class="btn">Clear</button>
   <label><input type="checkbox" id="donly"> Only between selected points</label>
+  <label><input type="checkbox" id="dline" checked> Polyline on / off</label>
+  <button id="dkml" class="btn" disabled title="Selected points and ticked results; lines are included only when Polyline is on">⬇ Download KML</button>
   <div id="sout" style="font-size:12px;color:#444"></div>
   <div id="dout" style="font-size:12px;color:#444;margin-top:4px"></div>
   <hr><b>Layers</b><div id="layers"></div>
@@ -565,7 +567,10 @@ map.on('load', async () => {
   markers.forEach((m, i) => m.getElement().dataset.i = i);
   const sel = [], COLORS = ['#ff4081','#ffea00','#76ff03','#ff9100','#b388ff','#40c4ff'];
   const MAX_PAIRS = 2000, MAX_ROWS = 200;
-  let pairs = [], customNo = 0;
+  let pairs = [], customNo = 0, drawFound = () => [];
+  const off = new Set(), pairKey = p => Math.min(p.a.id, p.b.id) + '|' + Math.max(p.a.id, p.b.id);   // results the user unticked
+  const onPairs = () => pairs.filter(p => !off.has(pairKey(p)));
+  const kmlBtn = () => { $('dkml').disabled = !sel.length && !onPairs().length; };
   const none = {type:'FeatureCollection', features:[]};
   map.addSource('found', {type:'geojson', data:none});
   map.addSource('sel', {type:'geojson', data:none});
@@ -578,7 +583,9 @@ map.on('load', async () => {
   map.addLayer({id:'found-label', type:'symbol', source:'found', filter:['!=',['get','t'],'pt'],
     layout:{'symbol-placement':'line-center', 'text-field':['get','txt'], 'text-size':12, 'text-font':['Noto Sans Regular']},
     paint:{'text-color':'#fff', 'text-halo-color':'#000', 'text-halo-width':1.5}});
-  map.addLayer({id:'sel-pt', type:'circle', source:'sel',
+  map.addLayer({id:'sel-line', type:'line', source:'sel', filter:['==',['geometry-type'],'LineString'],
+    paint:{'line-color':'#fff', 'line-width':3}});
+  map.addLayer({id:'sel-pt', type:'circle', source:'sel', filter:['==',['geometry-type'],'Point'],
     paint:{'circle-radius':8, 'circle-color':'#fff', 'circle-stroke-color':'#d50000', 'circle-stroke-width':3}});
   const feat = (type, coordinates, properties) => ({type:'Feature', properties, geometry:{type, coordinates}});
   const showBox = cs => { const bb = new maplibregl.LngLatBounds(); cs.forEach(c => bb.extend(c));
@@ -596,22 +603,26 @@ map.on('load', async () => {
     const out = [...q.matchAll(/(\d+\.?\d*|\.\d+)\s*(km|m)?/gi)].map(m => +m[1] * ((m[2] || $('dunit').value).toLowerCase() === 'm' ? 1 : 1000));
     return [...new Set(out)].filter(d => d > 0 && d < 5e6);
   }
+  const pathLen = cs => cs.reduce((t, c, i) => i ? t + hav(cs[i-1], c) : 0, 0);
   function selRedraw() {
-    map.getSource('sel').setData({type:'FeatureCollection', features: sel.map(p => feat('Point', p.c, {}))});
+    const path = sel.map(p => p.c), sf = sel.map(p => feat('Point', p.c, {}));
+    if (path.length > 1 && $('dline').checked) sf.push(feat('LineString', path, {}));
+    map.getSource('sel').setData({type:'FeatureCollection', features:sf});
     let rows = '', n = 0;
     for (let i = 0; i < sel.length; i++) for (let j = i+1; j < sel.length; j++) if (n++ < MAX_ROWS)
       rows += `<tr><td>${esc(sel[i].name)} → ${esc(sel[j].name)}</td><td><b>${fmt(hav(sel[i].c, sel[j].c))}</b></td></tr>`;
     $('sout').innerHTML = !sel.length
       ? (picking ? 'Click KML points, or anywhere on the map. Click a selected point again to remove it.' : '')
       : `<b>${sel.length} selected:</b> ${sel.slice(0, 20).map(p => esc(p.name)).join(', ')}${sel.length > 20 ? ' …' : ''}` +
+        (path.length > 1 && $('dline').checked ? `<br>Polyline length: <b>${fmt(pathLen(path))}</b>` : '') +
         (n ? `<div class="scr"><table>${rows}</table></div>` : '') + (n > MAX_ROWS ? `Showing ${MAX_ROWS} of ${n} distances.` : '');
     find(false);
   }
   function find(zoom) {
     const q = $('dq').value.trim(), ds = parseDistances(q), tol = Math.max(0, +$('dtol').value || 0), only = $('donly').checked;
-    pairs = [];
+    pairs = []; if (zoom) off.clear();
     const draw = fs => map.getSource('found').setData({type:'FeatureCollection', features:fs});
-    if (!ds.length) { draw([]); $('dout').innerHTML = q ? 'Type a distance such as <b>6 km</b> or <b>6, 7, 8, 17</b>.' : ''; return; }
+    if (!ds.length) { drawFound = () => { draw([]); return []; }; drawFound(); kmlBtn(); $('dout').innerHTML = q ? 'Type a distance such as <b>6 km</b> or <b>6, 7, 8, 17</b>.' : ''; return; }
     const selIds = new Set(sel.map(p => p.id)), extra = sel.filter(p => p.id < 0);
     const all = only ? [...sel] : [...kmlPts, ...extra];
     all.sort((a, b) => a.c[1] - b.c[1]);
@@ -630,33 +641,62 @@ map.on('load', async () => {
       if (pairs.length >= 4 * MAX_PAIRS) pairs = pairs.sort(byError).slice(0, MAX_PAIRS);   // keep the closest matches
     }
     pairs = pairs.sort(byError).slice(0, MAX_PAIRS).sort((x, y) => x.k - y.k || byError(x, y));
-    const col = k => COLORS[k % COLORS.length], fs = [];
+    const col = k => COLORS[k % COLORS.length];
+    drawFound = () => { const fs = [];
     sel.slice(0, 20).forEach(p => ds.forEach((d, k) => fs.push(feat('LineString', ringAt(p.c, d), {t:'ring', col:col(k), txt:fmt(d)}))));
-    pairs.forEach(p => { fs.push(feat('LineString', [p.a.c, p.b.c], {t:'pair', col:col(p.k), txt:fmt(p.d)}));
+    onPairs().forEach(p => { if ($('dline').checked) fs.push(feat('LineString', [p.a.c, p.b.c], {t:'pair', col:col(p.k), txt:fmt(p.d)}));
       fs.push(feat('Point', p.a.c, {t:'pt', col:col(p.k)}), feat('Point', p.b.c, {t:'pt', col:col(p.k)})); });
-    draw(fs);
-    const total = count.reduce((x, y) => x + y, 0);
+    draw(fs); kmlBtn(); return fs; };
+    const fs = drawFound(), total = count.reduce((x, y) => x + y, 0);
     let h = ds.map((d, k) => `<div><span class="sw" style="background:${col(k)}"></span><b>${fmt(d)}</b>: ${count[k]} pair${count[k] === 1 ? '' : 's'}</div>`).join('');
     if (sel.length) h += '<div>Dashed circles are the exact distance from each selected point.</div>';
     if (all.length < 2) h += only ? '<div>Select at least 2 points.</div>'
       : '<div>This file has too few KML points to compare. Use “Select points” and click the map.</div>';
     else if (!total) h += '<div>No matching points. Try a larger tolerance.</div>';
-    if (pairs.length) h += `<div class="scr"><table><tr><th>From</th><th>To</th><th>Distance</th></tr>` +
-      pairs.slice(0, MAX_ROWS).map((p, i) => `<tr data-i="${i}" title="Zoom to this pair"><td><span class="sw" style="background:${col(p.k)}"></span>${esc(p.a.name)}</td>` +
+    if (pairs.length) h += `<div class="scr"><table><tr><th></th><th>From</th><th>To</th><th>Distance</th></tr>` +
+      pairs.slice(0, MAX_ROWS).map((p, i) => `<tr data-i="${i}" title="Click to zoom to this pair"><td><input type="checkbox" title="Show and export this pair"${off.has(pairKey(p)) ? '' : ' checked'}></td><td><span class="sw" style="background:${col(p.k)}"></span>${esc(p.a.name)}</td>` +
         `<td>${esc(p.b.name)}</td><td>${fmt(p.d)}</td></tr>`).join('') + '</table></div>' +
       (total > MAX_ROWS ? `<div>List shows ${Math.min(MAX_ROWS, pairs.length)}, map shows ${pairs.length}, of ${total} pairs.</div>` : '') +
       '<button class="btn" id="dcsv" style="margin-top:4px">CSV</button>';
     $('dout').innerHTML = h;
-    $('dout').querySelectorAll('tr[data-i]').forEach(tr => tr.onclick = () => { const p = pairs[+tr.dataset.i]; showBox([p.a.c, p.b.c]); });
+    $('dout').querySelectorAll('tr[data-i]').forEach(tr => {
+      const p = pairs[+tr.dataset.i], cb = tr.querySelector('input');
+      cb.onchange = () => { cb.checked ? off.delete(pairKey(p)) : off.add(pairKey(p)); drawFound(); };
+      tr.onclick = e => { if (!cb.closest('td').contains(e.target)) showBox([p.a.c, p.b.c]); };
+    });
     if (pairs.length) $('dcsv').onclick = () => {
       const t = s => { s = String(s); return '"' + (/^[=+\-@]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"'; };
-      const csv = '\ufeffsearched_m,from,from_lon,from_lat,to,to_lon,to_lat,distance_m\n' + pairs.map(p =>
+      const csv = '\ufeffsearched_m,from,from_lon,from_lat,to,to_lon,to_lat,distance_m\n' + onPairs().map(p =>
         [ds[p.k], t(p.a.name), ...p.a.c, t(p.b.name), ...p.b.c, p.d.toFixed(2)].join(',')).join('\n');
       const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv'}));
       a.download = 'points_by_distance.csv'; a.click();
     };
     if (zoom && fs.length) showBox(fs.flatMap(f => f.geometry.type === 'Point' ? [f.geometry.coordinates] : f.geometry.coordinates));
   }
+  function buildKml() {                   // selected points + ticked results; lines only when Polyline is on
+    const lines = $('dline').checked, x = s => esc(String(s).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ''));
+    const kc = h => 'ff' + h.slice(5,7) + h.slice(3,5) + h.slice(1,3), at = c => c[0] + ',' + c[1] + ',0';      // KML colours are aabbggrr
+    const style = (id, h) => `<Style id="${id}"><IconStyle><color>${kc(h)}</color></IconStyle><LineStyle><color>${kc(h)}</color><width>3</width></LineStyle></Style>`;
+    const pt = (p, st) => `<Placemark><name>${x(p.name)}</name><styleUrl>#${st}</styleUrl><Point><coordinates>${at(p.c)}</coordinates></Point></Placemark>`;
+    const ln = (name, cs, st) => `<Placemark><name>${x(name)}</name><description>Length: ${fmt(pathLen(cs))}</description><styleUrl>#${st}</styleUrl>` +
+      `<LineString><tessellate>1</tessellate><coordinates>${cs.map(at).join(' ')}</coordinates></LineString></Placemark>`;
+    const folder = (name, items) => `<Folder><name>${x(name)}</name>\n${items.join('\n')}\n</Folder>\n`;
+    const ds = parseDistances($('dq').value), on = onPairs();
+    let body = style('sel', '#ffffff') + COLORS.map((c, i) => style('c' + i, c)).join('') + '\n';
+    if (sel.length) body += folder('Selected points', [...sel.map(p => pt(p, 'sel')),
+      ...(lines && sel.length > 1 ? [ln('Selected polyline', sel.map(p => p.c), 'sel')] : [])]);
+    ds.forEach((d, k) => { const ps = on.filter(p => p.k === k), st = 'c' + k % COLORS.length;
+      if (!ps.length) return;
+      const uniq = new Map(ps.flatMap(p => [[p.a.id, p.a], [p.b.id, p.b]]));
+      body += folder('Distance ' + fmt(d), [...[...uniq.values()].map(p => pt(p, st)),
+        ...(lines ? ps.map(p => ln(`${p.a.name} → ${p.b.name} (${fmt(p.d)})`, [p.a.c, p.b.c], st)) : [])]); });
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Points by distance</name>\n${body}</Document></kml>`;
+  }
+  $('dkml').onclick = () => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([buildKml()], {type:'application/vnd.google-earth.kml+xml'}));
+    a.download = $('dline').checked ? 'points_with_polylines.kml' : 'points_only.kml'; a.click();
+  };
+  $('dline').onchange = selRedraw;
   function pSet(on) {
     picking = on; $('sbtn').classList.toggle('on', on); $('sbtn').textContent = on ? '✔ Done' : '📍 Select points';
     map.getContainer().classList.toggle('pick', on);
@@ -665,7 +705,7 @@ map.on('load', async () => {
   }
   $('sbtn').onclick = () => { if (measuring) mSet(false); pSet(!picking); };
   $('sundo').onclick = () => { sel.pop(); selRedraw(); };
-  $('sclear').onclick = () => { sel.length = 0; customNo = 0; selRedraw(); };
+  $('sclear').onclick = () => { sel.length = 0; customNo = 0; off.clear(); selRedraw(); };
   $('dform').onsubmit = e => { e.preventDefault(); find(true); };
   $('dq').addEventListener('search', () => { if (!$('dq').value) find(false); });
   $('dtol').onchange = $('dunit').onchange = $('donly').onchange = () => find(false);
