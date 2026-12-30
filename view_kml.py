@@ -244,10 +244,12 @@ HTML = r"""<!DOCTYPE html>
   <label><input type="checkbox" id="donly"> Only between selected points</label>
   <label><input type="checkbox" id="dline" checked> Polyline on / off</label>
   <button id="dkml" class="btn" disabled title="Selected points and ticked results; lines are included only when Polyline is on">⬇ Download KML</button>
+  <label>Points in KML <select class="kpt"><option value="dot">Small yellow dot + number</option><option value="pin">Pin (default icon)</option></select></label>
   <div id="sout" style="font-size:12px;color:#444"></div>
   <div id="dout" style="font-size:12px;color:#444;margin-top:4px"></div>
   <hr><b>Layers</b> <button id="lall" class="btn">All</button> <button id="lnone" class="btn">None</button>
   <button id="lkml" class="btn" style="margin-top:4px" title="The file holds only the ticked layers">⬇ Download ticked layers (KML)</button>
+  <label>Points in KML <select class="kpt"><option value="dot">Small yellow dot + number</option><option value="pin">Pin (default icon)</option></select></label>
   <label><input type="checkbox" id="pts" checked> Points / labels</label><div id="layers"></div>
   <hr><b>Measure distance</b><br>
   <button id="mbtn" class="btn">📏 Start</button> <button id="mundo" class="btn">Undo</button> <button id="mclear" class="btn">Clear</button>
@@ -262,6 +264,12 @@ HTML = r"""<!DOCTYPE html>
 <script>
 async function loadData() { __LOADER__ }
 let measuring = false, picking = false;
+// How points look in downloaded KML files; the two selectors stay in step
+const kptSel = [...document.querySelectorAll('.kpt')];
+kptSel.forEach(e => e.onchange = () => kptSel.forEach(o => o.value = e.value));
+const DOT = '<IconStyle><color>ff00ffff</color><scale>0.35</scale><Icon><href>https://maps.google.com/mapfiles/kml/shapes/shaded_dot.png</href></Icon>' +
+  '<hotSpot x="0.5" y="0.5" xunits="fraction" yunits="fraction"/></IconStyle><LabelStyle><color>ffffffff</color><scale>0.9</scale></LabelStyle>';
+const kmlIcon = pin => kptSel[0].value === 'dot' ? DOT : pin;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // ---------- Elevation sampling from public Terrarium DEM tiles ----------
 const DEM_Z = 14, demTiles = new Map();
@@ -423,7 +431,7 @@ map.on('load', async () => {
     data.features.forEach(f => { const q = f.properties; if (q.kind === 'point' ? !ptsBox.checked : hidden.has(f.id)) return;
       if (!folders.has(q.folder)) folders.set(q.folder, []);
       folders.get(q.folder).push(`<Placemark><name>${x(q.name)}</name>${q.description ? `<description>${x(q.description)}</description>` : ''}` +
-        `<Style><LineStyle><color>${col(q.line)}</color><width>${q.width}</width></LineStyle><PolyStyle><color>${col(q.fill, q.fillOpacity)}</color></PolyStyle></Style>${geom(f.geometry)}</Placemark>\n`); });
+        `<Style>${q.kind === 'point' ? kmlIcon('') : ''}<LineStyle><color>${col(q.line)}</color><width>${q.width}</width></LineStyle><PolyStyle><color>${col(q.fill, q.fillOpacity)}</color></PolyStyle></Style>${geom(f.geometry)}</Placemark>\n`); });
     if (!folders.size) { alert('Tick at least one layer first.'); return; }
     const out = ['<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Selected layers</name>\n'];
     folders.forEach((items, name) => { out.push(`<Folder><name>${x(name || 'Layers')}</name>\n`); for (const i of items) out.push(i); out.push('</Folder>\n'); });
@@ -818,7 +826,7 @@ map.on('load', async () => {
   function buildKml() {                   // selected points + ticked results; lines only when Polyline is on
     const lines = $('dline').checked, x = s => esc(String(s).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ''));
     const kc = h => 'ff' + h.slice(5,7) + h.slice(3,5) + h.slice(1,3), at = c => c[0] + ',' + c[1] + ',0';      // KML colours are aabbggrr
-    const style = (id, h) => `<Style id="${id}"><IconStyle><color>${kc(h)}</color></IconStyle><LineStyle><color>${kc(h)}</color><width>3</width></LineStyle></Style>`;
+    const style = (id, h) => `<Style id="${id}">${kmlIcon(`<IconStyle><color>${kc(h)}</color></IconStyle>`)}<LineStyle><color>${kc(h)}</color><width>3</width></LineStyle></Style>`;
     const pt = (p, st) => `<Placemark><name>${x(p.name)}</name><styleUrl>#${st}</styleUrl><Point><coordinates>${at(p.c)}</coordinates></Point></Placemark>`;
     const ln = (name, cs, st, d) => `<Placemark><name>${x(name)}</name><description>Length: ${fmt(d)}</description><styleUrl>#${st}</styleUrl>` +
       `<LineString><tessellate>1</tessellate><coordinates>${cs.map(at).join(' ')}</coordinates></LineString></Placemark>`;
