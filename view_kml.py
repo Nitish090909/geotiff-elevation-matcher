@@ -197,7 +197,7 @@ HTML = r"""<!DOCTYPE html>
 <style>
   html,body,#map{margin:0;height:100%;font-family:system-ui,Segoe UI,sans-serif}
   #panel{position:absolute;top:10px;left:10px;z-index:2;background:#fff;border-radius:8px;
-         padding:10px 12px;box-shadow:0 2px 10px #0004;max-height:85vh;overflow:auto;font-size:13px;min-width:210px}
+         padding:10px 12px;box-shadow:0 2px 10px #0004;max-height:85vh;overflow:auto;font-size:13px;min-width:210px;max-width:min(340px,80vw);box-sizing:border-box}
   #panel h3{margin:0 0 6px;font-size:14px} #panel label{display:block;margin:3px 0;cursor:pointer}
   #panel hr{border:0;border-top:1px solid #ddd;margin:8px 0}
   .sw{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:middle;margin-right:4px}
@@ -213,6 +213,9 @@ HTML = r"""<!DOCTYPE html>
   #mout table{border-collapse:collapse;margin-top:4px} #mout td,#mout th{padding:1px 5px;border-bottom:1px solid #eee;text-align:right}
   .mlbl{background:#00bcd4;color:#fff;font:600 11px system-ui;padding:1px 5px;border-radius:3px;white-space:nowrap;pointer-events:none;
         box-shadow:0 1px 3px #0007}
+  .pick .lbl{pointer-events:auto;cursor:pointer}
+  #dout table{border-collapse:collapse;width:100%} #dout td,#dout th{padding:2px 5px;border-bottom:1px solid #eee;text-align:left}
+  #dout tr[data-i]{cursor:pointer} #dout tr[data-i]:hover{background:#e0f7fa} .scr{max-height:190px;overflow:auto;margin-top:4px}
   .lbl{color:#fff;font:600 11px system-ui;text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;pointer-events:none}
   .lbl::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;background:#ffeb3b;
                margin-right:3px;border:1px solid #000}
@@ -230,6 +233,14 @@ HTML = r"""<!DOCTYPE html>
     <option value="10">10 m</option><option value="20">20 m</option>
     <option value="50">50 m</option><option value="100">100 m</option></select></label>
   <div id="cinfo" style="margin-left:18px;color:#555;font-size:12px"></div>
+  <hr><b>Find points by distance</b>
+  <form id="dform" style="margin:4px 0;display:flex;gap:4px"><input id="dq" type="search" placeholder="🔍 e.g. 6 km  or  6, 7, 8, 17"
+    aria-label="Distances to find" style="flex:1;min-width:150px;padding:3px 6px"><button class="btn">Find</button></form>
+  <label>Tolerance ± <input id="dtol" type="number" min="0" step="any" value="50" style="width:60px"> m</label>
+  <button id="sbtn" class="btn">📍 Select points</button> <button id="sundo" class="btn">Undo</button> <button id="sclear" class="btn">Clear</button>
+  <label><input type="checkbox" id="donly"> Only between selected points</label>
+  <div id="sout" style="font-size:12px;color:#444"></div>
+  <div id="dout" style="font-size:12px;color:#444;margin-top:4px"></div>
   <hr><b>Layers</b><div id="layers"></div>
   <hr><b>Measure distance</b><br>
   <button id="mbtn" class="btn">📏 Start</button> <button id="mundo" class="btn">Undo</button> <button id="mclear" class="btn">Clear</button>
@@ -244,7 +255,7 @@ HTML = r"""<!DOCTYPE html>
 <div id="status">Loading KML data…</div>
 <script>
 async function loadData() { __LOADER__ }
-let measuring = false;
+let measuring = false, picking = false;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // ---------- Elevation sampling from public Terrarium DEM tiles ----------
 const DEM_Z = 14, demTiles = new Map();
@@ -342,12 +353,12 @@ map.on('zoomend', contourInfo); map.on('load', contourInfo);
 // Hover any contour -> elevation tooltip
 const cPop = new maplibregl.Popup({closeButton:false, closeOnClick:false, offset:8});
 map.on('mousemove', 'contour-line', e => {
-  if (measuring) { cPop.remove(); return; }
+  if (measuring || picking) { cPop.remove(); return; }
   const p = e.features[0].properties;
   map.getCanvas().style.cursor = 'crosshair';
   cPop.setLngLat(e.lngLat).setHTML(`<b>${p.ele} m</b> ${p.level ? '(major)' : '(minor)'}`).addTo(map);
 });
-map.on('mouseleave', 'contour-line', () => { if (!measuring) map.getCanvas().style.cursor=''; cPop.remove(); });
+map.on('mouseleave', 'contour-line', () => { if (!measuring && !picking) map.getCanvas().style.cursor=''; cPop.remove(); });
 document.getElementById('refs').onchange = e => ['refs','roads'].forEach(l =>
   map.setLayoutProperty(l,'visibility', e.target.checked ? 'visible':'none'));
 
@@ -402,13 +413,13 @@ map.on('load', async () => {
   // Click info
   ['kml-fill','kml-line'].forEach(l => {
     map.on('click', l, e => {
-      if (measuring) return;
+      if (measuring || picking) return;
       const p = e.features[0].properties;
       new maplibregl.Popup().setLngLat(e.lngLat).setHTML(
         `<b>${esc(p.name)}</b><br><small>${esc(p.folder)}</small>${p.description?'<hr>'+p.description:''}`).addTo(map);
     });
-    map.on('mouseenter', l, () => { if (!measuring) map.getCanvas().style.cursor='pointer'; });
-    map.on('mouseleave', l, () => { if (!measuring) map.getCanvas().style.cursor=''; });
+    map.on('mouseenter', l, () => { if (!measuring && !picking) map.getCanvas().style.cursor='pointer'; });
+    map.on('mouseleave', l, () => { if (!measuring && !picking) map.getCanvas().style.cursor=''; });
   });
   // ---------- Distance measurement ----------
   const mPts = [], mMarks = [];
@@ -417,9 +428,13 @@ map.on('load', async () => {
     paint:{'line-color':'#00e5ff', 'line-width':3, 'line-dasharray':[2,1]}});
   map.addLayer({id:'measure-pt', type:'circle', source:'measure', filter:['==',['geometry-type'],'Point'],
     paint:{'circle-radius':5, 'circle-color':'#00e5ff', 'circle-stroke-color':'#000', 'circle-stroke-width':1.5}});
-  const hav = (a, b) => { const R = 6371008.8, r = Math.PI/180, dLat = (b[1]-a[1])*r, dLon = (b[0]-a[0])*r;
-    const h = Math.sin(dLat/2)**2 + Math.cos(a[1]*r)*Math.cos(b[1]*r)*Math.sin(dLon/2)**2;
-    return 2*R*Math.asin(Math.min(1, Math.sqrt(h))); };
+  // WGS84 ellipsoid distance in metres (Andoyer-Lambert); a plain sphere is up to ~0.5 % off
+  const hav = (a, b) => { const r = Math.PI/180, F = (a[1]+b[1])/2*r, G = (a[1]-b[1])/2*r, l = (a[0]-b[0])/2*r;
+    const sq = x => x*x, sF = sq(Math.sin(F)), cF = 1-sF, sG = sq(Math.sin(G)), cG = 1-sG, sl = sq(Math.sin(l)), cl = 1-sl;
+    const S = sG*cl + cF*sl, C = cG*cl + sF*sl;
+    if (S === 0 || C === 0) return S ? Math.PI*6371008.8 : 0;
+    const w = Math.atan(Math.sqrt(S/C)), R = Math.sqrt(S*C)/w;
+    return 2*w*6378137*(1 + ((3*R-1)/(2*C)*sF*cG - (3*R+1)/(2*S)*cF*sG)/298.257223563); };
   const fmt = m => m >= 1000 ? (m/1000).toFixed(3) + ' km' : m.toFixed(1) + ' m';
   const mOut = document.getElementById('mout'), mBtn = document.getElementById('mbtn');
   function mRedraw() {
@@ -536,12 +551,136 @@ map.on('load', async () => {
     map.getCanvas().style.cursor = on ? 'crosshair' : '';
     on ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable(); mRedraw();
   }
-  mBtn.onclick = () => mSet(!measuring);
+  mBtn.onclick = () => { pSet(false); mSet(!measuring); };
   document.getElementById('mundo').onclick = () => { mPts.pop(); mRedraw(); };
   document.getElementById('mclear').onclick = () => { mPts.length = 0; profClosed = false; mRedraw(); };
   map.on('click', e => { if (measuring) { mPts.push([e.lngLat.lng, e.lngLat.lat]); mRedraw(); } });
   map.on('dblclick', e => { if (measuring) { e.preventDefault(); mSet(false); } });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && measuring) mSet(false); });
+
+  // ---------- Select points + find points by distance ----------
+  const $ = id => document.getElementById(id);
+  const kmlPts = data.features.filter(f => f.properties.kind==='point')
+    .map((f, i) => ({name: f.properties.name || `Point ${i+1}`, c: f.geometry.coordinates, id: i}));
+  markers.forEach((m, i) => m.getElement().dataset.i = i);
+  const sel = [], COLORS = ['#ff4081','#ffea00','#76ff03','#ff9100','#b388ff','#40c4ff'];
+  const MAX_PAIRS = 2000, MAX_ROWS = 200;
+  let pairs = [], customNo = 0;
+  const none = {type:'FeatureCollection', features:[]};
+  map.addSource('found', {type:'geojson', data:none});
+  map.addSource('sel', {type:'geojson', data:none});
+  map.addLayer({id:'found-line', type:'line', source:'found', filter:['==',['get','t'],'pair'],
+    paint:{'line-color':['get','col'], 'line-width':2.5}});
+  map.addLayer({id:'found-ring', type:'line', source:'found', filter:['==',['get','t'],'ring'],
+    paint:{'line-color':['get','col'], 'line-width':1.5, 'line-dasharray':[3,2]}});
+  map.addLayer({id:'found-pt', type:'circle', source:'found', filter:['==',['get','t'],'pt'],
+    paint:{'circle-radius':6, 'circle-color':['get','col'], 'circle-stroke-color':'#000', 'circle-stroke-width':1.5}});
+  map.addLayer({id:'found-label', type:'symbol', source:'found', filter:['!=',['get','t'],'pt'],
+    layout:{'symbol-placement':'line-center', 'text-field':['get','txt'], 'text-size':12, 'text-font':['Noto Sans Regular']},
+    paint:{'text-color':'#fff', 'text-halo-color':'#000', 'text-halo-width':1.5}});
+  map.addLayer({id:'sel-pt', type:'circle', source:'sel',
+    paint:{'circle-radius':8, 'circle-color':'#fff', 'circle-stroke-color':'#d50000', 'circle-stroke-width':3}});
+  const feat = (type, coordinates, properties) => ({type:'Feature', properties, geometry:{type, coordinates}});
+  const showBox = cs => { const bb = new maplibregl.LngLatBounds(); cs.forEach(c => bb.extend(c));
+    map.fitBounds(bb, {padding:{top:60, bottom:60, right:60, left:$('panel').offsetWidth + 40}, maxZoom:17}); };
+  function ringAt(c, d) {                 // circle exactly d metres from c
+    const r = Math.PI/180, la = c[1]*r, out = [];
+    const dest = (brg, dist) => { const q = dist/6371008.8, y = Math.asin(Math.sin(la)*Math.cos(q) + Math.cos(la)*Math.sin(q)*Math.cos(brg));
+      return [c[0] + Math.atan2(Math.sin(brg)*Math.sin(q)*Math.cos(la), Math.cos(q) - Math.sin(la)*Math.sin(y))/r, y/r]; };
+    for (let i = 0; i <= 180; i++) { let k = d, p;
+      for (let j = 0; j < 3; j++) { p = dest(i*2*r, k); k *= d / hav(c, p); }
+      out.push(p); }
+    return out;
+  }
+  function parseDistances(q) {            // "6, 7 km 500 m" -> metres (km unless "m" is written)
+    const out = [...q.matchAll(/(\d+\.?\d*|\.\d+)\s*(km|m)?/gi)].map(m => +m[1] * ((m[2] || '').toLowerCase() === 'm' ? 1 : 1000));
+    return [...new Set(out)].filter(d => d > 0 && d < 5e6);
+  }
+  function selRedraw() {
+    map.getSource('sel').setData({type:'FeatureCollection', features: sel.map(p => feat('Point', p.c, {}))});
+    let rows = '', n = 0;
+    for (let i = 0; i < sel.length; i++) for (let j = i+1; j < sel.length; j++) if (n++ < MAX_ROWS)
+      rows += `<tr><td>${esc(sel[i].name)} → ${esc(sel[j].name)}</td><td><b>${fmt(hav(sel[i].c, sel[j].c))}</b></td></tr>`;
+    $('sout').innerHTML = !sel.length
+      ? (picking ? 'Click KML points, or anywhere on the map. Click a selected point again to remove it.' : '')
+      : `<b>${sel.length} selected:</b> ${sel.slice(0, 20).map(p => esc(p.name)).join(', ')}${sel.length > 20 ? ' …' : ''}` +
+        (n ? `<div class="scr"><table>${rows}</table></div>` : '') + (n > MAX_ROWS ? `Showing ${MAX_ROWS} of ${n} distances.` : '');
+    find(false);
+  }
+  function find(zoom) {
+    const q = $('dq').value.trim(), ds = parseDistances(q), tol = Math.max(0, +$('dtol').value || 0), only = $('donly').checked;
+    pairs = [];
+    const draw = fs => map.getSource('found').setData({type:'FeatureCollection', features:fs});
+    if (!ds.length) { draw([]); $('dout').innerHTML = q ? 'Type a distance such as <b>6 km</b> or <b>6, 7, 8, 17</b>.' : ''; return; }
+    const selIds = new Set(sel.map(p => p.id)), extra = sel.filter(p => p.id < 0);
+    const all = only ? [...sel] : [...kmlPts, ...extra];
+    all.sort((a, b) => a.c[1] - b.c[1]);
+    const lim = Math.max(...ds) + tol, dLat = lim / 110500, count = ds.map(() => 0);
+    const byError = (a, b) => Math.abs(a.d - ds[a.k]) - Math.abs(b.d - ds[b.k]);
+    for (let i = 0; i < all.length; i++) for (let j = i+1; j < all.length; j++) {
+      const a = all[i], b = all[j];
+      if (b.c[1] - a.c[1] > dLat) break;                       // sorted by latitude: the rest are farther
+      if (sel.length && !selIds.has(a.id) && !selIds.has(b.id)) continue;
+      const d = hav(a.c, b.c);
+      if (d > lim) continue;
+      let k = -1; ds.forEach((t, n) => { const e = Math.abs(d - t); if (e <= tol && (k < 0 || e < Math.abs(d - ds[k]))) k = n; });
+      if (k < 0) continue;
+      count[k]++;
+      pairs.push(selIds.has(b.id) && !selIds.has(a.id) ? {a:b, b:a, d, k} : {a, b, d, k});
+      if (pairs.length >= 4 * MAX_PAIRS) pairs = pairs.sort(byError).slice(0, MAX_PAIRS);   // keep the closest matches
+    }
+    pairs = pairs.sort(byError).slice(0, MAX_PAIRS).sort((x, y) => x.k - y.k || byError(x, y));
+    const col = k => COLORS[k % COLORS.length], fs = [];
+    sel.slice(0, 20).forEach(p => ds.forEach((d, k) => fs.push(feat('LineString', ringAt(p.c, d), {t:'ring', col:col(k), txt:fmt(d)}))));
+    pairs.forEach(p => { fs.push(feat('LineString', [p.a.c, p.b.c], {t:'pair', col:col(p.k), txt:fmt(p.d)}));
+      fs.push(feat('Point', p.a.c, {t:'pt', col:col(p.k)}), feat('Point', p.b.c, {t:'pt', col:col(p.k)})); });
+    draw(fs);
+    const total = count.reduce((x, y) => x + y, 0);
+    let h = ds.map((d, k) => `<div><span class="sw" style="background:${col(k)}"></span><b>${fmt(d)}</b>: ${count[k]} pair${count[k] === 1 ? '' : 's'}</div>`).join('');
+    if (sel.length) h += '<div>Dashed circles are the exact distance from each selected point.</div>';
+    if (all.length < 2) h += only ? '<div>Select at least 2 points.</div>'
+      : '<div>This file has too few KML points to compare. Use “Select points” and click the map.</div>';
+    else if (!total) h += '<div>No matching points. Try a larger tolerance.</div>';
+    if (pairs.length) h += `<div class="scr"><table><tr><th>From</th><th>To</th><th>Distance</th></tr>` +
+      pairs.slice(0, MAX_ROWS).map((p, i) => `<tr data-i="${i}" title="Zoom to this pair"><td><span class="sw" style="background:${col(p.k)}"></span>${esc(p.a.name)}</td>` +
+        `<td>${esc(p.b.name)}</td><td>${fmt(p.d)}</td></tr>`).join('') + '</table></div>' +
+      (total > MAX_ROWS ? `<div>List shows ${Math.min(MAX_ROWS, pairs.length)}, map shows ${pairs.length}, of ${total} pairs.</div>` : '') +
+      '<button class="btn" id="dcsv" style="margin-top:4px">CSV</button>';
+    $('dout').innerHTML = h;
+    $('dout').querySelectorAll('tr[data-i]').forEach(tr => tr.onclick = () => { const p = pairs[+tr.dataset.i]; showBox([p.a.c, p.b.c]); });
+    if (pairs.length) $('dcsv').onclick = () => {
+      const t = s => { s = String(s); return '"' + (/^[=+\-@]/.test(s) ? "'" : '') + s.replace(/"/g, '""') + '"'; };
+      const csv = '\ufeffsearched_m,from,from_lon,from_lat,to,to_lon,to_lat,distance_m\n' + pairs.map(p =>
+        [ds[p.k], t(p.a.name), ...p.a.c, t(p.b.name), ...p.b.c, p.d.toFixed(2)].join(',')).join('\n');
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv'}));
+      a.download = 'points_by_distance.csv'; a.click();
+    };
+    if (zoom && fs.length) showBox(fs.flatMap(f => f.geometry.type === 'Point' ? [f.geometry.coordinates] : f.geometry.coordinates));
+  }
+  function pSet(on) {
+    picking = on; $('sbtn').classList.toggle('on', on); $('sbtn').textContent = on ? '✔ Done' : '📍 Select points';
+    map.getContainer().classList.toggle('pick', on);
+    map.getCanvas().style.cursor = on ? 'crosshair' : '';
+    on ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable(); selRedraw();
+  }
+  $('sbtn').onclick = () => { if (measuring) mSet(false); pSet(!picking); };
+  $('sundo').onclick = () => { sel.pop(); selRedraw(); };
+  $('sclear').onclick = () => { sel.length = 0; customNo = 0; selRedraw(); };
+  $('dform').onsubmit = e => { e.preventDefault(); find(true); };
+  $('dq').addEventListener('search', () => { if (!$('dq').value) find(false); });
+  $('dtol').onchange = $('donly').onchange = () => find(false);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && picking) pSet(false); });
+  map.on('click', e => {
+    if (!picking) return;
+    const near = list => { let best = null, bd = 14; list.forEach(p => { const q = map.project(p.c), d = Math.hypot(q.x - e.point.x, q.y - e.point.y);
+      if (d < bd) { bd = d; best = p; } }); return best; };
+    const lbl = e.originalEvent.target.closest && e.originalEvent.target.closest('.lbl');
+    const p = (lbl && kmlPts[+lbl.dataset.i]) || near(sel) || near(kmlPts) ||
+      {name: `S${++customNo}`, c: [e.lngLat.lng, e.lngLat.lat], id: -customNo};
+    const at = sel.findIndex(x => x.id === p.id);
+    at < 0 ? sel.push(p) : sel.splice(at, 1);
+    selRedraw();
+  });
 
   // Show coordinates under cursor
   const coord = document.createElement('div');

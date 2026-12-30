@@ -23,6 +23,8 @@ A Python-based geospatial application for working with GeoTIFF elevation data, s
 - **Contour lines**: auto spacing by zoom or a fixed 10 / 20 / 50 / 100 m interval. Every line is labelled with its elevation and major lines are drawn thicker; hover a line to see its elevation. *Contours come from public ~30 m AWS Terrain Tiles, not from your GeoTIFF.*
 - Click a shape for its name and folder; the coordinates under the cursor are shown.
 - **Measure distance**: press 📏 Start and click points P1, P2, … to see each segment length, the distance along the path from P1 and the straight-line distance from P1.
+- **Select points**: press 📍 Select points and click KML points (or anywhere on the map) to list the distance between every selected pair.
+- **Find points by distance**: type `6 km`, or several at once such as `6, 7, 8, 17`, to highlight every pair of KML points that far apart (± an adjustable tolerance, 50 m by default). With points selected, it searches from those points and draws circles at the exact distance. Click a result to zoom to it, or download the list as CSV.
 - **Elevation profile** of the measured path: chart with P1, P2, … markers, start/end/min/max elevation, total ascent and descent, net change and maximum slope. Hover the chart to see the spot on the map, and download the profile as CSV. *Uses public ~30 m terrain data.*
 - Download the map as a standalone HTML file.
 - Run it locally without Streamlit: `python view_kml.py path/to/file.kml`

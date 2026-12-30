@@ -46,7 +46,7 @@ tool = st.sidebar.radio("Tool", ["GeoTIFF Elevation Matcher", "KML Satellite Vie
 
 @st.cache_data(show_spinner=False, max_entries=2)
 def kml_viewer_page(kml_bytes, title):
-    """Convert an uploaded KML/KMZ into a self-contained satellite map page."""
+    """Convert an uploaded KML/KMZ into a self-contained satellite map page with distance search."""
     from view_kml import kml_to_geojson, build_html, get_lookat, summarize
     geojson = kml_to_geojson(kml_bytes)
     lon, lat = get_lookat(kml_bytes)
@@ -75,7 +75,7 @@ if tool == "KML Satellite Viewer":
     c4.metric("Layers", f"{counts['poly'] + counts['line']:,}")
     _kml_map_component(html=page, height=760, key=f"kml_map_{digest}", default=None)
     st.caption("Panel on the map: switch Satellite / Street map, toggle place names, each KML layer, point labels, "
-               "opacity, contour lines (auto or fixed 10/20/50/100 m interval, every line labelled, hover for "
+               "opacity, find points by distance (type 6 km, or 6, 7, 8, 17), select points to compare, contour lines (auto or fixed 10/20/50/100 m interval, every line labelled, hover for "
                "elevation) and a distance tool (📏 Start, click P1, P2, … to get each segment, the path length from P1 "
                "and the straight-line distance from P1, plus an elevation profile chart with ascent/descent, slope and CSV export). Contours come from public ~30 m terrain data (AWS Terrain Tiles), not from your GeoTIFF. "
                "Imagery © Esri, Maxar, Earthstar Geographics.")
