@@ -234,8 +234,8 @@ HTML = r"""<!DOCTYPE html>
     <option value="50">50 m</option><option value="100">100 m</option></select></label>
   <div id="cinfo" style="margin-left:18px;color:#555;font-size:12px"></div>
   <hr><b>Find points by distance</b>
-  <form id="dform" style="margin:4px 0;display:flex;gap:4px"><input id="dq" type="search" placeholder="🔍 e.g. 6 km  or  6, 7, 8, 17"
-    aria-label="Distances to find" style="flex:1;min-width:150px;padding:3px 6px"><button class="btn">Find</button></form>
+  <form id="dform" style="margin:4px 0;display:flex;gap:4px"><input id="dq" type="search" placeholder="🔍 e.g. 6, 7, 8, 17"
+    aria-label="Distances to find" style="flex:1;min-width:120px;padding:3px 6px"><select id="dunit" aria-label="Unit"><option value="km">km</option><option value="m">m</option></select><button class="btn">Find</button></form>
   <label>Tolerance ± <input id="dtol" type="number" min="0" step="any" value="50" style="width:60px"> m</label>
   <button id="sbtn" class="btn">📍 Select points</button> <button id="sundo" class="btn">Undo</button> <button id="sclear" class="btn">Clear</button>
   <label><input type="checkbox" id="donly"> Only between selected points</label>
@@ -435,7 +435,7 @@ map.on('load', async () => {
     if (S === 0 || C === 0) return S ? Math.PI*6371008.8 : 0;
     const w = Math.atan(Math.sqrt(S/C)), R = Math.sqrt(S*C)/w;
     return 2*w*6378137*(1 + ((3*R-1)/(2*C)*sF*cG - (3*R+1)/(2*S)*cF*sG)/298.257223563); };
-  const fmt = m => m >= 1000 ? (m/1000).toFixed(3) + ' km' : m.toFixed(1) + ' m';
+  const fmt = m => m >= 999.95 ? +(m/1000).toFixed(3) + ' km' : +m.toFixed(1) + ' m';   // 17 km, not 17.000 km
   const mOut = document.getElementById('mout'), mBtn = document.getElementById('mbtn');
   function mRedraw() {
     const feats = mPts.map(p => ({type:'Feature', geometry:{type:'Point', coordinates:p}}));
@@ -592,8 +592,8 @@ map.on('load', async () => {
       out.push(p); }
     return out;
   }
-  function parseDistances(q) {            // "6, 7 km 500 m" -> metres (km unless "m" is written)
-    const out = [...q.matchAll(/(\d+\.?\d*|\.\d+)\s*(km|m)?/gi)].map(m => +m[1] * ((m[2] || '').toLowerCase() === 'm' ? 1 : 1000));
+  function parseDistances(q) {            // "6, 7 km 500 m" -> metres; plain numbers use the km / m selector
+    const out = [...q.matchAll(/(\d+\.?\d*|\.\d+)\s*(km|m)?/gi)].map(m => +m[1] * ((m[2] || $('dunit').value).toLowerCase() === 'm' ? 1 : 1000));
     return [...new Set(out)].filter(d => d > 0 && d < 5e6);
   }
   function selRedraw() {
@@ -668,7 +668,7 @@ map.on('load', async () => {
   $('sclear').onclick = () => { sel.length = 0; customNo = 0; selRedraw(); };
   $('dform').onsubmit = e => { e.preventDefault(); find(true); };
   $('dq').addEventListener('search', () => { if (!$('dq').value) find(false); });
-  $('dtol').onchange = $('donly').onchange = () => find(false);
+  $('dtol').onchange = $('dunit').onchange = $('donly').onchange = () => find(false);
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && picking) pSet(false); });
   map.on('click', e => {
     if (!picking) return;
