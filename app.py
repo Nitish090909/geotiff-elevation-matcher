@@ -45,8 +45,13 @@ tool = st.sidebar.radio("Tool", ["GeoTIFF Elevation Matcher", "KML Satellite Vie
 
 
 @st.cache_data(show_spinner=False, max_entries=2)
-def kml_viewer_page(kml_bytes, title):
+def kml_viewer_page(kml_bytes, title, version):
     """Convert an uploaded KML/KMZ into a self-contained satellite map page with distance search."""
+    # The server keeps imported modules in memory across deploys, so reload to pick up a new view_kml.py.
+    # `version` (the file's modification time) makes the cache miss when that file changes.
+    import importlib
+    import view_kml
+    importlib.reload(view_kml)
     from view_kml import kml_to_geojson, build_html, get_lookat, summarize
     geojson = kml_to_geojson(kml_bytes)
     lon, lat = get_lookat(kml_bytes)
@@ -64,7 +69,9 @@ if tool == "KML Satellite Viewer":
         st.stop()
     with st.spinner(f"Converting {kml_upload.name} ({kml_upload.size / 1e6:.1f} MB) — large files can take a minute…"):
         try:
-            page, counts, digest = kml_viewer_page(kml_upload.getvalue(), kml_upload.name)
+            page, counts, digest = kml_viewer_page(
+                kml_upload.getvalue(), kml_upload.name,
+                os.path.getmtime(os.path.join(os.path.dirname(os.path.abspath(__file__)), "view_kml.py")))
         except Exception as exc:
             st.error(f"Could not read this KML/KMZ: {exc}")
             st.stop()
