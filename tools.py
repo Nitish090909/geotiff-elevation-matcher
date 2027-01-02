@@ -145,7 +145,8 @@ const map=new maplibregl.Map({container:'map',center:[(w+e)/2,15],zoom:1.6,maxPi
   {id:'pt',type:'circle',source:'shapes',filter:['==',['geometry-type'],'Point'],paint:{'circle-radius':5,'circle-color':'#ffeb3b','circle-stroke-color':'#000','circle-stroke-width':1}},
   {id:'txt',type:'symbol',source:'shapes',filter:['==',['geometry-type'],'Point'],layout:{'text-field':['get','t'],'text-font':['Noto Sans Medium'],'text-size':14,'text-offset':[0,1],'text-anchor':'top'},paint:{'text-color':'#fff','text-halo-color':'#000','text-halo-width':1.5}}]}});
 map.addControl(new maplibregl.NavigationControl({visualizePitch:true}));map.addControl(new maplibregl.FullscreenControl());
-map.once('load',()=>setTimeout(()=>{const c=map.cameraForBounds([[w,s],[e,n]],{padding:60});map.flyTo({...c,pitch:55,bearing:20,duration:4000});map.once('moveend',()=>map.setTerrain({source:'dem',exaggeration:1}))},1200));
+map.once('load',()=>setTimeout(()=>{const c=map.cameraForBounds([[w,s],[e,n]],{padding:60});const view={center:c.center,zoom:c.zoom-.3,pitch:50,bearing:20};map.flyTo({...view,duration:4000});
+ map.once('moveend',()=>{map.setTerrain({source:'dem',exaggeration:1});map.once('idle',()=>map.easeTo({...view,duration:800}))})},1200));
 </script></body></html>"""
     _kml_map(html=page, height=680, key=f"globe_{hash(page)}", default=None)
     st.caption("The yellow frame is your TIFF. Scroll out to see the whole Earth. Hold the right mouse button and drag to tilt. The hills here come from public data, not from your TIFF.")
