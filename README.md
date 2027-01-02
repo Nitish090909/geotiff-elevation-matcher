@@ -11,6 +11,8 @@ A Python-based geospatial application for working with GeoTIFF elevation data, s
 - Load and process GeoTIFF elevation data.
 - Work with geographic coordinates (latitude and longitude).
 - Extract elevation values at specified locations.
+- **Update a survey CSV**: upload a CSV with latitude and longitude and download the same file with the TIFF's elevation added. Your own columns stay unchanged; pick rows to export only those, and see every point on a map.
+- **CSV from TIFF**: export latitude, longitude and elevation for the area around your survey points or for a box you draw.
 - Compare elevation values and calculate differences.
 - Visualize elevation data using interactive Plotly charts.
 - Explore elevation surfaces in 2D and 3D.

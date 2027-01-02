@@ -1,6 +1,7 @@
 import io
 import math
 import hashlib
+import html as html_lib
 import json
 import xml.etree.ElementTree as ET
 import numpy as np
@@ -101,6 +102,8 @@ def read_raster(file_bytes):
             data = np.asarray(band.astype(np.float64).filled(np.nan), dtype=np.float64)
             scale = float(src.scales[0]) if src.scales else 1.0
             offset = float(src.offsets[0]) if src.offsets else 0.0
+            if src.nodata is None:  # common "no data" markers that some exports forget to declare
+                data[np.isin(data, [-9999.0, -32767.0, -32768.0]) | (np.abs(data) > 1e30)] = np.nan
             # Convert stored samples to physical values if the GeoTIFF defines scale/offset.
             data = data * scale + offset
             return {
@@ -178,6 +181,140 @@ def sample_dem(data, affine, xs, ys):
                     + v11 * dr * dc
                 )
     return nearest, bilinear, inside, rows_center, cols_center
+
+def read_points_csv(raw):
+    """Read a CSV twice: typed for calculations, and as plain text so the user's own values are exported unchanged."""
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise ValueError("Unknown text encoding. Save the file as CSV UTF-8.")
+    first_line = text.lstrip().split("\n", 1)[0]
+    sep = max([",", ";", "\t"], key=first_line.count)
+    typed = pd.read_csv(io.StringIO(text), sep=sep, decimal="," if sep == ";" else ".")
+    plain = pd.read_csv(io.StringIO(text), sep=sep, dtype=str, keep_default_na=False)
+    if len(typed) != len(plain) or not isinstance(typed.index, pd.RangeIndex):
+        raise ValueError("Some rows have more values than there are column names.")
+    plain.columns = typed.columns
+    return typed, plain
+
+def free_name(name, columns):
+    taken = {str(c).strip().lower() for c in columns}
+    candidate, n = name, 2
+    while candidate.lower() in taken:
+        candidate, n = f"{name}_{n}", n + 1
+    return candidate
+
+def updated_csv_table(plain_df, result):
+    """The user's own columns, unchanged, plus one elevation column and one status column."""
+    elevation = pd.to_numeric(result["sampled_elevation"], errors="coerce")
+    nearest = pd.to_numeric(result["DEM_nearest_pixel_elevation"], errors="coerce")
+    inside = result["inside_raster_extent"].astype(bool)
+    bad = result["match_status"].eq("Invalid/missing coordinates")
+    status = np.select(
+        [bad, ~inside, elevation.notna(), nearest.notna()],
+        ["bad or missing lat/long", "outside TIFF", "matched", "matched (nearest pixel)"], default="no data in TIFF")
+    has_elevation = any("elev" in str(c).lower() for c in plain_df.columns)
+    out = plain_df.copy()
+    elevation_name = free_name("elevation_tiff" if has_elevation else "elevation", out.columns)
+    out[elevation_name] = elevation.where(elevation.notna(), nearest.where(inside)).round(3)
+    status_name = free_name("elevation_status", out.columns)
+    out[status_name] = status
+    return out, elevation_name, status_name
+
+def raster_lonlat_info(raster):
+    """Lat/long range of the raster and its pixel size in metres (width, height), measured at the centre."""
+    west, south, east, north = transform_bounds(raster["crs"], "EPSG:4326", *raster["bounds"], densify_pts=21)
+    c, r = raster["width"] / 2, raster["height"] / 2
+    xs, ys = zip(*[raster["transform"] * q for q in [(c, r), (c + 1, r), (c, r + 1)]])
+    lon, lat = transform_coords(raster["crs"], "EPSG:4326", list(xs), list(ys))
+    def metres(i):
+        return math.hypot((lon[i] - lon[0]) * 111320 * math.cos(math.radians(lat[0])), (lat[i] - lat[0]) * 110800)
+    return (west, south, east, north), (metres(1), metres(2))
+
+def area_window(raster, box):
+    """Rows and columns of the raster that cover a (west, south, east, north) box, or None when they do not overlap."""
+    left, bottom, right, top = transform_bounds("EPSG:4326", raster["crs"], *box, densify_pts=21)
+    corners = [~raster["transform"] * q for q in [(left, bottom), (left, top), (right, bottom), (right, top)]]
+    c0 = max(0, math.floor(min(q[0] for q in corners)))
+    c1 = min(raster["width"], math.ceil(max(q[0] for q in corners)))
+    r0 = max(0, math.floor(min(q[1] for q in corners)))
+    r1 = min(raster["height"], math.ceil(max(q[1] for q in corners)))
+    return (r0, r1, c0, c1) if r1 > r0 and c1 > c0 else None
+
+def area_points(raster, box, step):
+    """Latitude, longitude and elevation of every step-th pixel centre inside the box; values are the TIFF's own."""
+    empty = pd.DataFrame(columns=["latitude", "longitude", "elevation"])
+    window = area_window(raster, box)
+    if window is None:
+        return empty
+    r0, r1, c0, c1 = window
+    rows, cols = np.meshgrid(np.arange(r0, r1, step), np.arange(c0, c1, step), indexing="ij")
+    values = raster["data"][rows, cols]
+    keep = np.isfinite(values)
+    rows, cols, values = rows[keep], cols[keep], values[keep]
+    if not values.size:
+        return empty
+    xs, ys = raster["transform"] * (cols + 0.5, rows + 0.5)
+    lon, lat = transform_coords(raster["crs"], "EPSG:4326", xs, ys)
+    lon, lat = np.asarray(lon), np.asarray(lat)
+    west, south, east, north = box
+    keep = (lon >= west) & (lon <= east) & (lat >= south) & (lat <= north)
+    return pd.DataFrame({"latitude": lat[keep].round(8), "longitude": lon[keep].round(8), "elevation": values[keep].round(3)})
+
+@st.cache_data(show_spinner=False, max_entries=3)
+def dem_overlay(tif_hash, _raster, opacity, max_dim=900):
+    """Downsample and reproject the DEM to WGS84 as an RGBA image. Returns (image, low, high), image None when empty."""
+    values = _raster["data"]
+    west, south, east, north = transform_bounds(_raster["crs"], "EPSG:4326", *_raster["bounds"], densify_pts=21)
+    stride = max(1, math.ceil(max(values.shape) / max_dim))
+    ratio = max((east - west) / max(north - south, 1e-9), 1e-6)
+    width = max_dim if ratio >= 1 else max(1, min(max_dim, int(round(max_dim * ratio))))
+    height = max_dim if ratio < 1 else max(1, min(max_dim, int(round(max_dim / ratio))))
+    out = np.full((height, width), np.nan, dtype=np.float32)
+    reproject(
+        source=values[::stride, ::stride].astype(np.float32), destination=out,
+        src_transform=_raster["transform"] * Affine.scale(stride, stride), src_crs=_raster["crs"], src_nodata=np.nan,
+        dst_transform=from_bounds(west, south, east, north, width, height), dst_crs="EPSG:4326", dst_nodata=np.nan,
+        resampling=Resampling.bilinear)
+    finite = out[np.isfinite(out)]
+    if not finite.size:
+        return None, None, None
+    lo, hi = np.nanpercentile(finite, [2, 98])
+    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+        lo, hi = float(finite.min()), float(finite.max() + 1e-9)
+    norm = np.clip((np.nan_to_num(out, nan=lo) - lo) / (hi - lo), 0, 1)
+    palette = np.array([[35, 100, 65], [120, 145, 75], [190, 170, 115], [205, 205, 185], [250, 250, 245]], dtype=float)
+    rgb = np.stack([np.interp(norm, [0.0, 0.25, 0.5, 0.75, 1.0], palette[:, ch]) for ch in range(3)], axis=-1).astype(np.uint8)
+    alpha = (np.isfinite(out).astype(np.uint8) * int(255 * opacity))[:, :, None]
+    return np.concatenate([rgb, alpha], axis=-1), float(lo), float(hi)
+
+def survey_map(raster, tif_hash, tif_box, points=None, view=None, rectangle=None):
+    """Satellite map with the TIFF on top; points is a table with lat, lon, label and ok columns."""
+    west, south, east, north = tif_box
+    fmap = folium.Map(location=[(south + north) / 2, (west + east) / 2], zoom_start=13, tiles=None,
+                      control_scale=True, prefer_canvas=True)
+    folium.TileLayer(
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        attr="Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community",
+        name="Satellite imagery", control=False, max_zoom=22, max_native_zoom=18).add_to(fmap)
+    image, _, _ = dem_overlay(tif_hash, raster, 0.6)
+    if image is not None:
+        folium.raster_layers.ImageOverlay(image=image, bounds=[[south, west], [north, east]], opacity=1.0, name="TIFF").add_to(fmap)
+    folium.Rectangle([[south, west], [north, east]], color="#ffffff", weight=2, fill=False, tooltip="TIFF area").add_to(fmap)
+    if rectangle:
+        folium.Rectangle([[rectangle[1], rectangle[0]], [rectangle[3], rectangle[2]]], color="#00e5ff", weight=3,
+                         fill=False, tooltip="Chosen area").add_to(fmap)
+    if points is not None:
+        for lat, lon, label, ok in points[["lat", "lon", "label", "ok"]].itertuples(index=False):
+            folium.CircleMarker([lat, lon], radius=4, color="#000000", weight=1, fill=True, fill_opacity=1,
+                                fill_color="#ffeb3b" if ok else "#e53935", tooltip=html_lib.escape(label)).add_to(fmap)
+    w, so, e, n = view or tif_box
+    fmap.fit_bounds([[so, w], [n, e]])
+    return fmap
 
 def parse_kml_surveys(kml_bytes):
     """Read KML Point placemarks and pair Start/End points within each Folder."""
@@ -322,7 +459,18 @@ m3.metric("Minimum value", f"{np.nanmin(data):,.3f}")
 m4.metric("Maximum value", f"{np.nanmax(data):,.3f}")
 st.caption(f'CRS: {raster["crs"]} · Pixel resolution: {raster["resolution"]} · Band 1 units: {unit}')
 
-tab_map, tab_3d, tab_match, tab_kml, tab_osm, tab_meta = st.tabs(["2D Elevation Map", "3D Terrain", "Match CSV Coordinates", "KML Survey Lines", "OpenStreetMap & Area", "Raster Metadata"])
+tif_hash = hashlib.sha256(tif_file.getvalue()).hexdigest()
+try:
+    tif_box, pixel_size = raster_lonlat_info(raster)
+except Exception as exc:
+    st.error(f"Could not work out the latitude/longitude of this TIFF: {exc}")
+    st.stop()
+d1, d2, d3 = st.columns(3)
+d1.metric("Latitude range", f"{tif_box[1]:.5f} – {tif_box[3]:.5f}")
+d2.metric("Longitude range", f"{tif_box[0]:.5f} – {tif_box[2]:.5f}")
+d3.metric("Pixel size on the ground", f"{pixel_size[0]:.2f} × {pixel_size[1]:.2f} m")
+
+tab_map, tab_3d, tab_match, tab_area, tab_kml, tab_osm, tab_meta = st.tabs(["2D Elevation Map", "3D Terrain", "Match CSV Coordinates", "CSV from TIFF", "KML Survey Lines", "OpenStreetMap & Area", "Raster Metadata"])
 
 with tab_map:
     max_dim = st.slider("Maximum display dimension", 250, 2000, 1000, 50)
@@ -416,14 +564,14 @@ with tab_3d:
     st.caption(f"3D surface uses every {stride_3d} pixel(s) for display performance. The original raster remains unchanged; coordinate matching uses full-resolution data.")
 
 with tab_match:
-    st.subheader("Sample elevation at your electrode coordinates")
-    st.write("Upload the electrode CSV. The app transforms longitude/latitude from EPSG:4326 into the GeoTIFF CRS, then samples the raster at each location.")
-    csv_file = st.file_uploader("2. Upload electrode/location CSV", type=["csv"], key="points_upload")
+    st.subheader("Get elevation from the TIFF for your survey points")
+    st.write("Upload the CSV of your survey points with latitude and longitude. The app finds each point in the TIFF, reads the elevation there, and gives you back the same CSV with the elevation added.")
+    csv_file = st.file_uploader("2. Upload survey points CSV", type=["csv"], key="points_upload")
     if csv_file is None:
-        st.info("Choose your electrode CSV (for example, electrodes_180.csv).")
+        st.info("Choose a CSV that has a latitude column and a longitude column (decimal degrees).")
     else:
         try:
-            points_df = pd.read_csv(csv_file)
+            points_df, plain_df = read_points_csv(csv_file.getvalue())
         except Exception as exc:
             st.error(f"Could not read the CSV: {exc}")
             st.stop()
@@ -446,14 +594,27 @@ with tab_match:
         method = st.radio("Sampling method", ["Bilinear interpolation", "Nearest pixel"], horizontal=True,
                           help="Bilinear estimates a continuous surface from the four surrounding pixel centers. Nearest pixel returns the closest raster cell.")
         signature_payload = "|".join([
-            hashlib.sha256(tif_file.getvalue()).hexdigest(),
+            tif_hash,
             hashlib.sha256(csv_file.getvalue()).hexdigest(),
             str(lon_col), str(lat_col), str(existing_col), str(method)
         ])
         current_signature = hashlib.sha256(signature_payload.encode("utf-8")).hexdigest()
+        lon_values = pd.to_numeric(points_df[lon_col], errors="coerce")
+        lat_values = pd.to_numeric(points_df[lat_col], errors="coerce")
+        def count_inside(lon, lat):
+            return int((lon.between(tif_box[0], tif_box[2]) & lat.between(tif_box[1], tif_box[3])).sum())
+        if lon_col != lat_col and count_inside(lon_values, lat_values) == 0:
+            if count_inside(lat_values, lon_values):
+                st.warning("Latitude and longitude look swapped. Exchange the two columns above.")
+            elif lat_values.notna().any() and lon_values.notna().any():
+                st.warning(f"None of these points are inside the TIFF. Your CSV covers latitude {lat_values.min():.5f} to {lat_values.max():.5f} "
+                           f"and longitude {lon_values.min():.5f} to {lon_values.max():.5f}. Check that the TIFF and the CSV are for the same place, "
+                           "and that the values are decimal degrees.")
+            else:
+                st.warning("The chosen columns do not hold decimal-degree numbers such as 25.62288 and 94.11261.")
         if lon_col == lat_col:
             st.error("Choose different columns for longitude and latitude.")
-        elif st.button("Sample elevation for every row", type="primary"):
+        elif st.button("Get elevation for every point", type="primary"):
             work = points_df.copy()
             longitude = pd.to_numeric(work[lon_col], errors="coerce")
             latitude = pd.to_numeric(work[lat_col], errors="coerce")
@@ -509,6 +670,7 @@ with tab_match:
             st.session_state["elevation_match_source_name"] = csv_file.name
             st.session_state["elevation_match_method"] = method
             st.session_state["elevation_match_signature"] = current_signature
+            st.session_state["elevation_match_tif"] = tif_hash
 
         if ("elevation_match_result" in st.session_state and
                 st.session_state.get("elevation_match_signature") == current_signature):
@@ -530,10 +692,46 @@ with tab_match:
                     b.metric("Maximum absolute difference", f"{diff.abs().max():.4f} {unit}")
                     c.metric(f"Within 0.5 {unit}", f"{int((diff.abs() <= 0.5).sum())} points")
                     st.caption("Difference is sampled DEM elevation minus the selected existing elevation column. Confirm both use the same vertical units and datum.")
-            st.dataframe(dataframe_for_display(result), width="stretch", height=420)
-            csv_bytes = result.to_csv(index=False).encode("utf-8")
-            st.download_button("Download matched results as CSV", csv_bytes,
-                               file_name="electrode_elevation_matches.csv", mime="text/csv")
+            updated, elevation_name, status_name = updated_csv_table(plain_df, result)
+            matched = updated[status_name].str.startswith("matched")
+            st.markdown("#### Your updated CSV")
+            st.write(f"Your own columns are unchanged. New columns: **{elevation_name}** and **{status_name}**. "
+                     "To download only some points, tick their rows; with nothing ticked you get all of them.")
+            picked = st.dataframe(dataframe_for_display(updated), width="stretch", height=380, hide_index=True,
+                                  on_select="rerun", selection_mode="multi-row", key=f"pick_{current_signature[:16]}")
+            chosen_rows = sorted(picked.selection.rows)
+            export = updated.iloc[chosen_rows] if chosen_rows else updated
+            base_name = csv_file.name.rsplit(".", 1)[0]
+            st.download_button(
+                f"⬇ Download updated CSV ({len(export):,} {'picked' if chosen_rows else 'points'})",
+                export.to_csv(index=False).encode("utf-8-sig"), type="primary",
+                file_name=f"{base_name}_{'picked' if chosen_rows else 'with'}_elevation.csv", mime="text/csv", key="download_updated_csv")
+            st.caption(f"Each elevation is read from the TIFF, whose pixels are {pixel_size[0]:.2f} × {pixel_size[1]:.2f} m, in the TIFF's own "
+                       f"units and height reference ({unit}). It can only be as accurate as the TIFF itself.")
+
+            on_map = pd.DataFrame({"lat": lat_values, "lon": lon_values, "elevation": updated[elevation_name],
+                                   "status": updated[status_name], "ok": matched})
+            on_map["label"] = [f"Row {i + 1}: " + (f"{e:.3f}" if pd.notna(e) else t)
+                               for i, (e, t) in enumerate(zip(on_map["elevation"], on_map["status"]))]
+            if chosen_rows:
+                on_map = on_map.iloc[chosen_rows]
+            on_map = on_map[on_map["lat"].between(-90, 90) & on_map["lon"].between(-180, 180)]
+            if len(on_map):
+                st.markdown("#### Map of your points")
+                st.caption("Yellow: elevation found. Red: outside the TIFF or no data there. White outline: the TIFF. Hover a point for its row and elevation.")
+                if len(on_map) > 3000:
+                    st.caption(f"Showing 3,000 of {len(on_map):,} points to keep the map fast. The CSV has all of them.")
+                    on_map = on_map.iloc[np.linspace(0, len(on_map) - 1, 3000).astype(int)]
+                focus = on_map[on_map["ok"]] if on_map["ok"].any() else on_map
+                pad = 0.0003
+                st_folium(survey_map(raster, tif_hash, tif_box, on_map,
+                                     view=(focus["lon"].min() - pad, focus["lat"].min() - pad, focus["lon"].max() + pad, focus["lat"].max() + pad)),
+                          width=None, height=520, returned_objects=[], key="match_points_map")
+
+            with st.expander("Detailed results (raster position, both sampling methods, differences)"):
+                st.dataframe(dataframe_for_display(result), width="stretch", height=420)
+                st.download_button("Download detailed results as CSV", result.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"{base_name}_elevation_details.csv", mime="text/csv")
             summary = pd.DataFrame([
                 ["Input CSV", st.session_state.get("elevation_match_source_name", csv_file.name)],
                 ["GeoTIFF CRS", raster["crs"]],
@@ -546,13 +744,106 @@ with tab_match:
             ], columns=["Item", "Value"])
             try:
                 xlsx_bytes = make_excel_bytes(summary, result)
-                st.download_button("Download matched results as Excel", xlsx_bytes,
-                                   file_name="electrode_elevation_matches.xlsx",
+                st.download_button("Download detailed results as Excel", xlsx_bytes,
+                                   file_name=f"{base_name}_elevation_details.xlsx",
                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             except Exception as exc:
                 st.warning(f"Excel export could not be prepared: {exc}. CSV export is available.")
         elif "elevation_match_result" in st.session_state:
-            st.info("The uploaded CSV or selected columns/method changed. Click **Sample elevation for every row** to refresh the results.")
+            st.info("The uploaded CSV or selected columns/method changed. Click **Get elevation for every point** to refresh the results.")
+
+with tab_area:
+    st.subheader("Make a CSV of latitude, longitude and elevation from the TIFF")
+    st.write("Choose an area. Every row is the centre of one TIFF pixel with that pixel's own elevation.")
+    area_choice = st.radio("Area", ["Around my survey points", "A box I choose"], horizontal=True, key="area_choice")
+    survey_result = st.session_state.get("elevation_match_result")
+    survey_points = None
+    if survey_result is not None and st.session_state.get("elevation_match_tif") == tif_hash:
+        survey_points = pd.DataFrame({"lat": survey_result["input_latitude"], "lon": survey_result["input_longitude"],
+                                      "ok": survey_result["inside_raster_extent"].astype(bool)})
+        survey_points["label"] = [f"Row {i + 1}" for i in range(len(survey_points))]
+        survey_points = survey_points[survey_points["ok"]]
+    box = None
+    if area_choice == "Around my survey points":
+        if survey_points is None or survey_points.empty:
+            st.info("First upload your CSV in **Match CSV Coordinates** and press **Get elevation for every point**. Or pick **A box I choose**.")
+        else:
+            margin = st.number_input("Extra space around the points (metres)", min_value=0.0, value=10.0, step=5.0, key="area_margin")
+            dlat = margin / 110800
+            dlon = dlat / math.cos(math.radians(float(survey_points["lat"].mean())))
+            box = (survey_points["lon"].min() - dlon, survey_points["lat"].min() - dlat,
+                   survey_points["lon"].max() + dlon, survey_points["lat"].max() + dlat)
+    else:
+        st.write("Draw a rectangle on the map with the ⬛ tool, or type the limits below the map.")
+        box_keys = ["area_west", "area_south", "area_east", "area_north"]
+        if st.session_state.get("area_tif") != tif_hash:       # a new TIFF: start from its middle part
+            st.session_state["area_tif"] = tif_hash
+            w, so, e, n = tif_box
+            for key, value in zip(box_keys, [w + (e - w) * 0.4, so + (n - so) * 0.4, w + (e - w) * 0.6, so + (n - so) * 0.6]):
+                st.session_state[key] = round(value, 7)
+        box = tuple(st.session_state.get(k, v) for k, v in zip(box_keys, tif_box))
+    if box is not None:
+        area_map = survey_map(raster, tif_hash, tif_box, None if survey_points is None else survey_points.head(3000),
+                              view=box if area_choice == "Around my survey points" else tif_box, rectangle=box)
+        if area_choice == "A box I choose":
+            Draw(export=False, edit_options={"edit": False, "remove": False},
+                 draw_options={"rectangle": True, "polyline": False, "polygon": False, "circle": False,
+                               "marker": False, "circlemarker": False}).add_to(area_map)
+            drawn_state = st_folium(area_map, width=None, height=520, returned_objects=["last_active_drawing"], key="area_draw_map")
+            shape = (drawn_state or {}).get("last_active_drawing")
+            if shape and shape != st.session_state.get("area_last_shape"):
+                st.session_state["area_last_shape"] = shape
+                ring = shape["geometry"]["coordinates"][0]
+                lons, lats = [q[0] for q in ring], [q[1] for q in ring]
+                for key, value in zip(box_keys, [min(lons), min(lats), max(lons), max(lats)]):
+                    st.session_state[key] = round(value, 7)
+                st.rerun()
+            b1, b2, b3, b4 = st.columns(4)
+            limits = [b3.number_input("Longitude from", -180.0, 180.0, format="%.7f", step=0.0001, key="area_west"),
+                      b1.number_input("Latitude from", -90.0, 90.0, format="%.7f", step=0.0001, key="area_south"),
+                      b4.number_input("Longitude to", -180.0, 180.0, format="%.7f", step=0.0001, key="area_east"),
+                      b2.number_input("Latitude to", -90.0, 90.0, format="%.7f", step=0.0001, key="area_north")]
+            box = (min(limits[0], limits[2]), min(limits[1], limits[3]), max(limits[0], limits[2]), max(limits[1], limits[3]))
+        else:
+            st_folium(area_map, width=None, height=520, returned_objects=[], key="area_points_map")
+        window = area_window(raster, box) if box[2] > box[0] and box[3] > box[1] else None
+        if window is None:
+            st.warning("This area does not overlap the TIFF.")
+        else:
+            max_rows = 1_000_000       # Excel cannot open more rows than this
+            pixels = (window[1] - window[0]) * (window[3] - window[2])
+            smallest = max(1, math.ceil(math.sqrt(pixels / max_rows)))
+            suggested = max(1, math.ceil(math.sqrt(pixels / 200_000)))
+            step = int(st.number_input("Take one point every … pixels (1 = every pixel)", min_value=smallest, value=suggested, step=1,
+                                       key=f"area_step_{smallest}_{suggested}"))
+            rows_about = math.ceil((window[1] - window[0]) / step) * math.ceil((window[3] - window[2]) / step)
+            st.caption(f"One point about every {pixel_size[0] * step:.2f} m, up to {rows_about:,} rows."
+                       + (f" The smallest step for this area is {smallest}, to stay under {max_rows:,} rows." if smallest > 1 else ""))
+            area_signature = (tif_hash, box, step)
+            if st.button("Make CSV from this area", type="primary"):
+                with st.spinner("Reading the TIFF…"):
+                    table = area_points(raster, box, step)
+                st.session_state["area_result"] = (area_signature, table, table.to_csv(index=False).encode("utf-8-sig"))
+            made = st.session_state.get("area_result")
+            if made and made[0] == area_signature:
+                table = made[1]
+                if table.empty:
+                    st.warning("The TIFF has no elevation data in this area.")
+                else:
+                    e1, e2, e3 = st.columns(3)
+                    e1.metric("Points", f"{len(table):,}")
+                    e2.metric("Lowest elevation", f"{table['elevation'].min():,.3f}")
+                    e3.metric("Highest elevation", f"{table['elevation'].max():,.3f}")
+                    st.dataframe(table.head(1000), width="stretch", height=300, hide_index=True,
+                                 column_config={"latitude": st.column_config.NumberColumn(format="%.8f"),
+                                                "longitude": st.column_config.NumberColumn(format="%.8f"),
+                                                "elevation": st.column_config.NumberColumn(format="%.3f")})
+                    if len(table) > 1000:
+                        st.caption("Showing the first 1,000 rows. The download has all of them.")
+                    st.download_button(f"⬇ Download area CSV ({len(table):,} points)", made[2],
+                                       file_name=f"{tif_file.name.rsplit('.', 1)[0]}_area_points.csv", mime="text/csv", type="primary", key="download_area_csv")
+            elif made:
+                st.info("The area or spacing changed. Press **Make CSV from this area** again.")
 
 with tab_kml:
     st.subheader("KML survey lines, DEM elevations, and profiles")
@@ -809,39 +1100,9 @@ for (const l of lines) {{
         # Downsample and reproject the DEM to WGS84 for a light-weight map overlay.
         if display_mode in ("OpenStreetMap + elevation overlay", "Satellite imagery + elevation overlay", "Elevation overlay only") and dem_bounds:
             try:
-                max_overlay_dim = 900
-                overlay_stride = max(1, math.ceil(max(data.shape) / max_overlay_dim))
-                source_overlay = data[::overlay_stride, ::overlay_stride]
-                geographic_ratio = max((east - west) / max(north - south, 1e-9), 1e-6)
-                if geographic_ratio >= 1:
-                    dst_width = max_overlay_dim
-                    dst_height = max(1, min(max_overlay_dim, int(round(max_overlay_dim / geographic_ratio))))
-                else:
-                    dst_height = max_overlay_dim
-                    dst_width = max(1, min(max_overlay_dim, int(round(max_overlay_dim * geographic_ratio))))
-                destination = np.full((dst_height, dst_width), np.nan, dtype=np.float32)
-                source_transform = raster["transform"] * Affine.scale(overlay_stride, overlay_stride)
-                destination_transform = from_bounds(west, south, east, north, dst_width, dst_height)
-                reproject(
-                    source=source_overlay.astype(np.float32), destination=destination,
-                    src_transform=source_transform, src_crs=raster["crs"], src_nodata=np.nan,
-                    dst_transform=destination_transform, dst_crs="EPSG:4326", dst_nodata=np.nan,
-                    resampling=Resampling.bilinear
-                )
-                overlay_values = destination
-                finite_overlay = overlay_values[np.isfinite(overlay_values)]
-                if finite_overlay.size:
-                    lo, hi = np.nanpercentile(finite_overlay, [2, 98])
-                    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
-                        lo, hi = float(np.nanmin(finite_overlay)), float(np.nanmax(finite_overlay) + 1e-9)
-                    norm = np.clip((overlay_values - lo) / (hi - lo), 0, 1)
-                    stops = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
-                    palette = np.array([[35, 100, 65], [120, 145, 75], [190, 170, 115], [205, 205, 185], [250, 250, 245]], dtype=float)
-                    rgb = np.stack([np.interp(norm, stops, palette[:, ch]) for ch in range(3)], axis=-1).astype(np.uint8)
-                    alpha = (np.isfinite(overlay_values).astype(np.uint8) * int(255 * opacity))[:, :, None]
-                    rgba = np.concatenate([rgb, alpha], axis=-1)
-                    # Pass a NumPy RGBA array, not a PIL Image object. Folium converts
-                    # the array to a PNG data URL that is JSON/HTML serializable.
+                rgba, lo, hi = dem_overlay(tif_hash, raster, opacity)
+                if rgba is not None:
+                    dst_height, dst_width = rgba.shape[:2]
                     folium.raster_layers.ImageOverlay(
                         image=rgba,
                         bounds=dem_bounds,
