@@ -2,3 +2,13 @@
 # Allow KML/KMZ and GeoTIFF uploads up to 200 MB
 maxUploadSize = 200
 maxMessageSize = 300
+
+[theme]
+base = "light"
+primaryColor = "#0b5d3b"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#eef4ef"
+textColor = "#16261d"
+font = "Overpass:https://fonts.googleapis.com/css2?family=Overpass:wght@600;700;800&display=swap"
+baseFontSize = 19
+baseFontWeight = 600

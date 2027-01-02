@@ -45,12 +45,14 @@ def kml_color(c, default="#ff3333"):
     return f"#{r}{g}{b}", round(int(a, 16) / 255, 2)
 
 
-def parse_coords(text):
+def parse_coords(text, keep_z=False):
     pts = []
     for tok in (text or "").split():
         parts = tok.split(",")
         if len(parts) >= 2:
             pts.append([round(float(parts[0]), 7), round(float(parts[1]), 7)])
+            if keep_z and len(parts) > 2 and parts[2]:
+                pts[-1].append(float(parts[2]))
     return pts
 
 
@@ -97,7 +99,7 @@ def style_of(st):
     return s
 
 
-def kml_to_geojson(path):
+def kml_to_geojson(path, keep_z=False):
     """Convert a KML/KMZ (path or bytes) into a GeoJSON FeatureCollection dict.
     One feature per placemark and geometry kind (poly / line / point)."""
     styles = read_styles(path)
@@ -131,17 +133,17 @@ def kml_to_geojson(path):
                         rings = []
                         ob = g.find(f"{NS}outerBoundaryIs/{NS}LinearRing/{NS}coordinates")
                         if ob is not None:
-                            rings.append(parse_coords(ob.text))
+                            rings.append(parse_coords(ob.text, keep_z))
                         for ib in g.findall(f"{NS}innerBoundaryIs/{NS}LinearRing/{NS}coordinates"):
-                            rings.append(parse_coords(ib.text))
+                            rings.append(parse_coords(ib.text, keep_z))
                         if rings and len(rings[0]) >= 3:
                             polys.append(rings)
                     elif g.tag == NS + "LineString":
-                        c = parse_coords(g.findtext(NS + "coordinates"))
+                        c = parse_coords(g.findtext(NS + "coordinates"), keep_z)
                         if len(c) >= 2:
                             lines.append(c)
                     elif g.tag == NS + "Point":
-                        c = parse_coords(g.findtext(NS + "coordinates"))
+                        c = parse_coords(g.findtext(NS + "coordinates"), keep_z)
                         if c:
                             points.append(c[0])
 
@@ -194,72 +196,87 @@ HTML = r"""<!DOCTYPE html>
 <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script src="https://unpkg.com/maplibre-contour@0.1.0/dist/index.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Overpass:wght@600;700;800&display=swap" rel="stylesheet">
 <style>
-  html,body,#map{margin:0;height:100%;font-family:system-ui,Segoe UI,sans-serif}
-  #panel{position:absolute;top:10px;left:10px;z-index:2;background:#fff;border-radius:8px;
-         padding:10px 12px;box-shadow:0 2px 10px #0004;max-height:85vh;overflow:auto;font-size:13px;min-width:210px;max-width:min(340px,80vw);box-sizing:border-box}
-  #panel h3{margin:0 0 6px;font-size:14px} #panel label{display:block;margin:3px 0;cursor:pointer}
-  #panel hr{border:0;border-top:1px solid #ddd;margin:8px 0}
-  .sw{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:middle;margin-right:4px}
-  #prof{position:absolute;left:330px;right:60px;bottom:34px;z-index:2;background:#fffffff2;border-radius:8px;
-        box-shadow:0 2px 10px #0004;display:none;font:12px system-ui;padding:6px 10px 4px}
-  #prof .hd{display:flex;gap:14px;align-items:center;flex-wrap:wrap} #prof .hd b{font-size:13px}
-  #prof .x{margin-left:auto;cursor:pointer;border:0;background:none;font-size:16px}
-  #prof svg{width:100%;height:175px;display:block} #prof .note{color:#888;font-size:11px;font-weight:400} #prof .st{color:#333} #prof .st span{margin-right:10px}
-  #status{position:absolute;bottom:30px;left:50%;transform:translateX(-50%);background:#000c;color:#fff;
-          padding:8px 14px;border-radius:6px;z-index:3}
-  .btn{font-size:12px;padding:2px 7px;cursor:pointer;border:1px solid #bbb;border-radius:4px;background:#f6f6f6}
-  .btn.on{background:#00bcd4;color:#fff;border-color:#0097a7}
-  #mout table{border-collapse:collapse;margin-top:4px} #mout td,#mout th{padding:1px 5px;border-bottom:1px solid #eee;text-align:right}
-  .mlbl{background:#00bcd4;color:#fff;font:600 11px system-ui;padding:1px 5px;border-radius:3px;white-space:nowrap;pointer-events:none;
-        box-shadow:0 1px 3px #0007}
+  html,body,#map{margin:0;height:100%}
+  body,button,input,select,#map,.maplibregl-popup-content{font:700 17px/1.4 Overpass,'Segoe UI',sans-serif;color:#16261d}
+  #panel{position:absolute;top:10px;left:10px;z-index:2;background:#fff;border:2px solid #16261d;border-radius:8px;max-height:calc(100% - 64px);overflow:auto;
+         width:min(380px,calc(100vw - 20px));box-sizing:border-box}
+  #ptop{position:sticky;top:0;z-index:1;display:flex;gap:10px;align-items:center;justify-content:space-between;background:#0b5d3b;color:#fff;padding:8px 8px 8px 14px}
+  #ptop span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #panel.shut{width:auto} #panel.shut details,#panel.shut #ptop span{display:none} #panel.shut #ptop{padding:0} #panel.shut #ptop .btn{border:0}
+  #panel details{border-top:2px solid #16261d} #panel #ptop + details{border-top:0} #panel details > div{padding:2px 14px 14px}
+  #panel summary{display:flex;align-items:center;justify-content:space-between;cursor:pointer;min-height:48px;padding:0 14px}
+  #panel summary::-webkit-details-marker{display:none} #panel summary::after{content:'+';font-size:24px;color:#0b5d3b} #panel details[open] summary::after{content:'−'}
+  #panel label{display:block;margin:8px 0;cursor:pointer;overflow-wrap:anywhere} #panel small{font-size:inherit;color:#4c6155}
+  #panel .f{display:grid;gap:4px} .row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;align-items:center}
+  #panel select,#panel input[type=search],#panel input[type=number]{min-height:44px;box-sizing:border-box;width:100%;min-width:0;padding:4px 10px;border:1px solid #8aa094;border-radius:6px;background:#eef4ef}
+  #panel .row select{width:auto} #panel .row input[type=search]{flex:1 1 120px}
+  input[type=checkbox],input[type=radio]{width:20px;height:20px;margin:0 8px 0 0;vertical-align:-4px;accent-color:#0b5d3b} input[type=range]{width:100%;accent-color:#0b5d3b}
+  .sw{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-1px;margin-right:6px;border:1px solid #16261d}
+  .btn{min-height:44px;padding:4px 14px;cursor:pointer;border:2px solid #0b5d3b;border-radius:6px;background:#fff;color:#0b5d3b}
+  .btn:hover{background:#e3f0e8} .btn.go{background:#0b5d3b;color:#fff} .btn.go:hover{background:#08472d} .btn.wide{width:100%} .btn:disabled{opacity:.45;cursor:default}
+  .btn.on{background:#ffc400;color:#16261d;border-color:#16261d}
+  :focus-visible{outline:3px solid #ffc400;outline-offset:2px}
+  #prof{position:absolute;left:410px;right:60px;bottom:40px;z-index:2;background:#fff;border:2px solid #16261d;border-radius:8px;display:none;padding:8px 14px 6px}
+  #prof .hd{display:flex;gap:14px;align-items:center;flex-wrap:wrap} #prof .hd .btn:first-of-type{margin-left:auto}
+  #prof svg{width:100%;height:175px;display:block} #prof svg text{font-size:13px} #prof .note{color:#4c6155} #prof .st span{margin-right:14px;white-space:nowrap}
+  #status{position:absolute;bottom:40px;left:50%;transform:translateX(-50%);background:#16261d;color:#fff;padding:10px 18px;border-radius:6px;z-index:3}
+  #panel table{border-collapse:collapse;width:100%;margin-top:4px} #panel td,#panel th{padding:6px 6px 6px 0;border-bottom:1px solid #c5d3ca;text-align:left;overflow-wrap:anywhere}
+  #mout{overflow-x:auto} #dout tr[data-i]{cursor:pointer} #dout tr[data-i]:hover{background:#e3f0e8} .scr{max-height:260px;overflow:auto;margin-top:4px}
+  .mlbl{background:#ffc400;color:#16261d;font-size:14px;padding:1px 6px;border-radius:4px;border:1px solid #16261d;white-space:nowrap;pointer-events:none}
   .pick .lbl{pointer-events:auto;cursor:pointer}
-  #dout table{border-collapse:collapse;width:100%} #dout td,#dout th{padding:2px 5px;border-bottom:1px solid #eee;text-align:left}
-  #dout tr[data-i]{cursor:pointer} #dout tr[data-i]:hover{background:#e0f7fa} .scr{max-height:190px;overflow:auto;margin-top:4px}
-  .lbl{color:#fff;font:600 11px system-ui;text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap;pointer-events:none}
+  .lbl{color:#fff;font-size:13px;text-shadow:0 0 3px #000,0 0 3px #000,0 0 2px #000;white-space:nowrap;pointer-events:none}
   .lbl::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;background:#ffeb3b;
                margin-right:3px;border:1px solid #000}
+  #coord{position:absolute;bottom:6px;right:60px;background:#fff;padding:2px 10px;border-radius:4px;z-index:1}
+  #coord:empty{display:none} .maplibregl-ctrl-attrib,.maplibregl-ctrl-attrib a,.maplibregl-ctrl-scale{font-size:13px;color:#16261d}
+  @media (max-width:760px){#prof{left:10px;right:10px} #coord{display:none}}
 </style></head><body>
 <div id="map"></div>
 <div id="panel">
-  <h3>__TITLE__</h3>
-  <b>Base map</b>
-  <label><input type="radio" name="base" value="sat" checked> Satellite</label>
-  <label><input type="radio" name="base" value="osm"> Street map</label>
-  <label><input type="checkbox" id="refs" checked> Place names / roads</label>
-  <label><input type="checkbox" id="contour"> Contour lines</label>
-  <label style="margin-left:18px">Interval <select id="cint">
-    <option value="auto" selected>Auto (by zoom)</option>
-    <option value="10">10 m</option><option value="20">20 m</option>
-    <option value="50">50 m</option><option value="100">100 m</option></select></label>
-  <div id="cinfo" style="margin-left:18px;color:#555;font-size:12px"></div>
-  <hr><b>Find points by distance</b>
-  <form id="dform" style="margin:4px 0;display:flex;gap:4px"><input id="dq" type="search" placeholder="🔍 e.g. 6, 7, 8, 17"
-    aria-label="Distances to find" style="flex:1;min-width:120px;padding:3px 6px"><select id="dunit" aria-label="Unit"><option value="km">km</option><option value="m">m</option></select><button class="btn">Find</button></form>
-  <label>Measure <select id="dmode"><option value="line">Straight line</option><option value="curve">Along KML curve / line</option></select></label>
-  <div id="cbox" style="display:none"><label>Curve <select id="dcurve" style="max-width:230px"></select></label>
-  <label>Curve within <input id="dsnap" type="number" min="1" step="any" value="50" style="width:60px"> m of a point</label></div>
-  <label>Tolerance ± <input id="dtol" type="number" min="0" step="any" value="50" style="width:60px"> m</label>
-  <button id="sbtn" class="btn">📍 Select points</button> <button id="sundo" class="btn">Undo</button> <button id="sclear" class="btn">Clear</button>
-  <label><input type="checkbox" id="donly"> Only between selected points</label>
-  <label><input type="checkbox" id="dline" checked> Polyline on / off</label>
-  <button id="dkml" class="btn" disabled title="Selected points and ticked results; lines are included only when Polyline is on">⬇ Download KML</button>
-  <label>Points in KML <select class="kpt"><option value="dot">Small yellow dot + number</option><option value="pin">Pin (default icon)</option></select></label>
-  <label><input type="checkbox" class="ksnap"> Move points onto the line</label><div class="ksnapinfo" style="font-size:12px;color:#555"></div>
-  <div id="sout" style="font-size:12px;color:#444"></div>
-  <div id="dout" style="font-size:12px;color:#444;margin-top:4px"></div>
-  <hr><b>Layers</b> <button id="lall" class="btn">All</button> <button id="lnone" class="btn">None</button>
-  <button id="lkml" class="btn" style="margin-top:4px" title="The file holds only the ticked layers">⬇ Download ticked layers (KML)</button>
-  <label>Points in KML <select class="kpt"><option value="dot">Small yellow dot + number</option><option value="pin">Pin (default icon)</option></select></label>
-  <label><input type="checkbox" class="ksnap"> Move points onto the line</label><div class="ksnapinfo" style="font-size:12px;color:#555"></div>
-  <label><input type="checkbox" id="pts" checked> Points / labels</label><div id="layers"></div>
-  <hr><b>Measure distance</b><br>
-  <button id="mbtn" class="btn">📏 Start</button> <button id="mundo" class="btn">Undo</button> <button id="mclear" class="btn">Clear</button>
-  <div id="mout" style="font-size:12px;color:#444;margin-top:4px">Press Start, then click points on the map (P1, P2, …). Double-click or Esc to finish.</div>
-  <hr><label>Opacity <input type="range" id="op" min="0" max="1" step="0.05" value="0.85"></label>
+  <div id="ptop"><span>__TITLE__</span><button id="pshut" class="btn" aria-expanded="true">Hide</button></div>
+  <details open><summary>Find points by distance</summary><div>
+    <form id="dform" class="row"><input id="dq" type="search" placeholder="6, 7, 8, 17" aria-label="Distances to find"><select id="dunit" aria-label="Unit"><option value="km">km</option><option value="m">m</option></select><button class="btn go">Find</button></form>
+    <label class="f">Measure <select id="dmode"><option value="line">In a straight line</option><option value="curve">Along the road or line</option></select></label>
+    <div id="cbox" style="display:none"><label class="f">Road or line <select id="dcurve"></select></label>
+    <label class="f">Use points this close to the line (metres) <input id="dsnap" type="number" min="1" step="any" value="50"></label></div>
+    <label class="f">Allowed difference (metres) <input id="dtol" type="number" min="0" step="any" value="50"></label>
+    <div class="row"><button id="sbtn" class="btn">Select points</button><button id="sundo" class="btn">Undo</button><button id="sclear" class="btn">Clear</button></div>
+    <label><input type="checkbox" id="donly">Only between selected points</label>
+    <label><input type="checkbox" id="dline" checked>Show the line</label>
+    <div id="sout"></div>
+    <div id="dout"></div>
+    <label class="f">Points in the KML <select class="kpt"><option value="dot">Small yellow dot and number</option><option value="pin">Pin</option></select></label>
+    <label><input type="checkbox" class="ksnap">Move points onto the line</label><div class="ksnapinfo"></div>
+    <button id="dkml" class="btn go wide" disabled title="Selected points and ticked results. Lines are included only when Show the line is ticked.">Download KML</button>
+  </div></details>
+  <details><summary>Measure on the map</summary><div>
+    <div class="row"><button id="mbtn" class="btn">Start</button><button id="mundo" class="btn">Undo</button><button id="mclear" class="btn">Clear</button></div>
+    <div id="mout">Press Start, then click points on the map. Double-click to finish.</div>
+  </div></details>
+  <details><summary>Layers and download</summary><div>
+    <div class="row"><button id="lall" class="btn">All</button><button id="lnone" class="btn">None</button></div>
+    <label><input type="checkbox" id="pts" checked>Points and numbers</label><div id="layers" class="scr"></div>
+    <label class="f">Points in the KML <select class="kpt"><option value="dot">Small yellow dot and number</option><option value="pin">Pin</option></select></label>
+    <label><input type="checkbox" class="ksnap">Move points onto the line</label><div class="ksnapinfo"></div>
+    <button id="lkml" class="btn go wide" title="The file holds only the ticked layers">Download ticked layers</button>
+  </div></details>
+  <details><summary>Map style</summary><div>
+    <label><input type="radio" name="base" value="sat" checked>Satellite</label>
+    <label><input type="radio" name="base" value="osm">Street map</label>
+    <label><input type="checkbox" id="refs" checked>Place names and roads</label>
+    <label><input type="checkbox" id="contour">Contour lines</label>
+    <label class="f">One contour every <select id="cint">
+      <option value="auto" selected>Automatic</option>
+      <option value="10">10 m</option><option value="20">20 m</option>
+      <option value="50">50 m</option><option value="100">100 m</option></select></label>
+    <div id="cinfo"></div>
+    <label class="f">Strength of the colours <input type="range" id="op" min="0" max="1" step="0.05" value="0.85"></label>
+  </div></details>
 </div>
-<div id="prof"><div class="hd"><b>Elevation profile <span class="note">(public ~30 m terrain data)</span></b>
-  <button class="btn" id="pcsv">CSV</button><button class="x" id="pclose" title="Hide">✕</button></div>
+<div id="prof"><div class="hd"><b>Elevation profile <span class="note">(public data, about 30 m detail)</span></b>
+  <button class="btn" id="pcsv">Download CSV</button><button class="btn" id="pclose">Hide</button></div>
   <div class="st" id="pstat">Loading elevation…</div>
   <svg id="psvg"></svg></div>
 <div id="status">Loading KML data…</div>
@@ -334,7 +351,7 @@ const map = new maplibregl.Map({
        layout:{visibility:'none', 'symbol-placement':'line', 'symbol-spacing':220,
                'text-size':['match',['get','level'],1,12,9.5],
                'text-field':['concat',['number-format',['get','ele'],{}],' m'],
-               'text-font':['Noto Sans Regular']},
+               'text-font':['Noto Sans Medium']},
        paint:{'text-color':['match',['get','level'],1,'#fff3b0','#ffffff'],
               'text-halo-color':'#000', 'text-halo-width':1.2}}]},
   center: [__LON__, __LAT__], zoom: 12
@@ -350,6 +367,11 @@ document.querySelectorAll('input[name=base]').forEach(r => r.onchange = () => {
 const cLayers = ['contour-line','contour-label'];
 document.getElementById('contour').onchange = e => cLayers.forEach(l =>
   map.setLayoutProperty(l,'visibility', e.target.checked ? 'visible':'none'));
+(() => {                               // show or hide the panel; starts hidden on a phone
+  const box = document.getElementById('panel'), b = document.getElementById('pshut');
+  const shut = on => { box.classList.toggle('shut', on); b.textContent = on ? 'Show tools' : 'Hide'; b.setAttribute('aria-expanded', !on); };
+  b.onclick = () => shut(!box.classList.contains('shut')); if (innerWidth < 640) shut(true);
+})();
 const cintSel = document.getElementById('cint');
 function contourInfo() {
   const z = Math.floor(map.getZoom()), box = document.getElementById('cinfo');
@@ -359,10 +381,10 @@ function contourInfo() {
     pair = keys.length ? AUTO[Math.max(...keys)] : null;
   } else pair = z >= 11 ? [+cintSel.value, +cintSel.value*5] : null;
   box.innerHTML = pair
-    ? `<span style="display:inline-block;width:18px;border-top:1px solid #d4a800"></span> minor every <b>${pair[0]} m</b><br>`+
-      `<span style="display:inline-block;width:18px;border-top:3px solid #d4a800"></span> major every <b>${pair[1]} m</b><br>`+
-      `<i>Hover a line to see its elevation</i>`
-    : '<i>Zoom in to see contours</i>';
+    ? `<span style="display:inline-block;width:18px;border-top:1px solid #d4a800"></span> thin line every <b>${pair[0]} m</b><br>`+
+      `<span style="display:inline-block;width:18px;border-top:3px solid #d4a800"></span> thick line every <b>${pair[1]} m</b><br>`+
+      `Point at a line to see its height`
+    : 'Zoom in to see contour lines';
 }
 cintSel.onchange = e => { map.getSource('contours').setTiles([contourUrl(e.target.value)]); contourInfo(); };
 map.on('zoomend', contourInfo); map.on('load', contourInfo);
@@ -411,7 +433,7 @@ map.on('load', async () => {
     const p = f.properties, col = p.kind==='poly' ? p.fill : p.line;
     const lab = document.createElement('label');
     lab.innerHTML = `<input type="checkbox" checked> <span class="sw" style="background:${col}"></span>`+
-                    `${esc(p.name) || '(unnamed)'} <small style="color:#888">${p.kind}</small>`;
+                    `${esc(p.name) || '(unnamed)'} <small>${p.kind === 'poly' ? 'area' : 'line'}</small>`;
     lab.querySelector('input').onchange = e => { e.target.checked ? hidden.delete(f.id) : hidden.add(f.id); applyFilter(); };
     box.appendChild(lab);
   });
@@ -450,7 +472,7 @@ map.on('load', async () => {
   const b = new maplibregl.LngLatBounds();
   const walk = c => typeof c[0]==='number' ? b.extend(c) : c.forEach(walk);
   data.features.forEach(f => walk(f.geometry.coordinates));
-  if (!b.isEmpty()) map.fitBounds(b, {padding:40, duration:0});
+  if (!b.isEmpty()) map.fitBounds(b, {padding: innerWidth > 800 ? {top:40, bottom:50, right:60, left:420} : 40, duration:0});
 
   // Click info
   ['kml-fill','kml-line'].forEach(l => {
@@ -494,7 +516,7 @@ map.on('load', async () => {
       if (i) rows += `<tr><td>P${i}→P${i+1}</td><td>${fmt(seg)}</td><td>${fmt(along)}</td><td>${fmt(direct)}</td></tr>`;
     });
     mOut.innerHTML = mPts.length < 2
-      ? (measuring ? `Click the map to add points (${mPts.length} so far).` : 'Press Start, then click points on the map (P1, P2, …). Double-click or Esc to finish.')
+      ? (measuring ? `Click the map to add points (${mPts.length} so far).` : 'Press Start, then click points on the map. Double-click to finish.')
       : `<b>Total along path: ${fmt(along)}</b><br>Straight P1 → P${mPts.length}: ${fmt(hav(mPts[0], mPts[mPts.length-1]))}` +
         `<table><tr><th>Segment</th><th>Length</th><th>From P1 (path)</th><th>From P1 (straight)</th></tr>${rows}</table>`;
     updateProfile();
@@ -589,7 +611,7 @@ map.on('load', async () => {
   }
   window.addEventListener('resize', () => { if (profData.length && prof.style.display === 'block') updateProfile(); });
   function mSet(on) {
-    measuring = on; mBtn.classList.toggle('on', on); mBtn.textContent = on ? '✔ Finish' : '📏 Start';
+    measuring = on; mBtn.classList.toggle('on', on); mBtn.textContent = on ? 'Finish' : 'Start';
     map.getCanvas().style.cursor = on ? 'crosshair' : '';
     on ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable(); mRedraw();
   }
@@ -621,7 +643,7 @@ map.on('load', async () => {
   map.addLayer({id:'found-pt', type:'circle', source:'found', filter:['==',['get','t'],'pt'],
     paint:{'circle-radius':6, 'circle-color':['get','col'], 'circle-stroke-color':'#000', 'circle-stroke-width':1.5}});
   map.addLayer({id:'found-label', type:'symbol', source:'found', filter:['in',['get','t'],['literal',['pair','ring']]],
-    layout:{'symbol-placement':'line-center', 'text-field':['get','txt'], 'text-size':12, 'text-font':['Noto Sans Regular']},
+    layout:{'symbol-placement':'line-center', 'text-field':['get','txt'], 'text-size':12, 'text-font':['Noto Sans Medium']},
     paint:{'text-color':'#fff', 'text-halo-color':'#000', 'text-halo-width':1.5}});
   map.addLayer({id:'sel-line', type:'line', source:'sel', filter:['==',['geometry-type'],'LineString'],
     paint:{'line-color':'#fff', 'line-width':3}});
@@ -632,7 +654,7 @@ map.on('load', async () => {
   map.addLayer({id:'mark-pt', type:'circle', source:'found', filter:['==',['get','t'],'mark'],
     paint:{'circle-radius':7, 'circle-color':'#fff', 'circle-stroke-color':['get','col'], 'circle-stroke-width':4}});
   map.addLayer({id:'mark-label', type:'symbol', source:'found', filter:['==',['get','t'],'mark'],
-    layout:{'text-field':['get','txt'], 'text-size':12, 'text-font':['Noto Sans Regular'], 'text-anchor':'top', 'text-offset':[0,0.9]},
+    layout:{'text-field':['get','txt'], 'text-size':12, 'text-font':['Noto Sans Medium'], 'text-anchor':'top', 'text-offset':[0,0.9]},
     paint:{'text-color':'#fff', 'text-halo-color':'#000', 'text-halo-width':1.5}});
   const feat = (type, coordinates, properties) => ({type:'Feature', properties, geometry:{type, coordinates}});
   const showBox = cs => { const bb = new maplibregl.LngLatBounds(); cs.forEach(c => bb.extend(c));
@@ -732,7 +754,7 @@ map.on('load', async () => {
     map.getSource('sel').setData({type:'FeatureCollection', features:sf});
     let rows = '', n = 0;
     for (let i = 0; i < sel.length; i++) for (let j = i+1; j < sel.length; j++) if (n++ < MAX_ROWS) { const l = link(sel[i], sel[j]);
-      rows += `<tr><td>${esc(sel[i].name)} → ${esc(sel[j].name)}</td><td><b>${fmt(l.d)}</b>${curveMode() ? (l.ch ? `<br><small>straight ${fmt(hav(sel[i].c, sel[j].c))}</small>` : '<br><small>straight (not on one curve)</small>') : ''}</td></tr>`; }
+      rows += `<tr><td>${esc(sel[i].name)} → ${esc(sel[j].name)}</td><td><b>${fmt(l.d)}</b>${curveMode() ? (l.ch ? `<br><small>straight ${fmt(hav(sel[i].c, sel[j].c))}</small>` : '<br><small>straight (not on one line)</small>') : ''}</td></tr>`; }
     $('sout').innerHTML = !sel.length
       ? (picking ? 'Click KML points, or anywhere on the map. Click a selected point again to remove it.' : '')
       : `<b>${sel.length} selected:</b> ${sel.slice(0, 20).map(p => esc(p.name)).join(', ')}${sel.length > 20 ? ' …' : ''}` +
@@ -797,18 +819,18 @@ map.on('load', async () => {
     draw(fs); kmlBtn(); return fs; };
     const fs = drawFound(), total = count.reduce((x, y) => x + y, 0);
     let h = ds.map((d, k) => `<div><span class="sw" style="background:${col(k)}"></span><b>${fmt(d)}</b>: ${count[k]} pair${count[k] === 1 ? '' : 's'}</div>`).join('');
-    h += `<div>Measured ${curveMode() ? 'along the KML curve' : 'in a straight line'}.</div>`;
-    if (sel.length) h += curveMode() ? `<div>${marks.length ? 'White dots are the exact spots on the curve.' : 'The curve does not reach that far from the selected points.'}</div>`
+    h += `<div>Measured ${curveMode() ? 'along the line' : 'in a straight line'}.</div>`;
+    if (sel.length) h += curveMode() ? `<div>${marks.length ? 'White dots are the exact places on the line.' : 'The line does not reach that far from the selected points.'}</div>`
       : '<div>Dashed circles are the exact distance from each selected point.</div>';
     if (all.length < 2) h += only ? '<div>Select at least 2 points.</div>'
       : '<div>This file has too few KML points to compare. Use “Select points” and click the map.</div>';
-    else if (!total && curveMode()) h += '<div>No matching points on the curve. Try a larger tolerance, a larger “Curve within”, or Straight line.</div>';
-    else if (!total) h += '<div>No matching points. Try a larger tolerance.</div>';
+    else if (!total && curveMode()) h += '<div>No matching points on the line. Allow a larger difference, or measure in a straight line.</div>';
+    else if (!total) h += '<div>No matching points. Allow a larger difference.</div>';
     if (pairs.length) h += `<div class="scr"><table><tr><th></th><th>From</th><th>To</th><th>Distance</th></tr>` +
       pairs.slice(0, MAX_ROWS).map((p, i) => `<tr data-i="${i}" title="Click to zoom to this pair"><td><input type="checkbox" title="Show and export this pair"${off.has(pairKey(p)) ? '' : ' checked'}></td><td><span class="sw" style="background:${col(p.k)}"></span>${esc(p.a.name)}</td>` +
         `<td>${esc(p.b.name)}</td><td>${fmt(p.d)}</td></tr>`).join('') + '</table></div>' +
       (total > MAX_ROWS ? `<div>List shows ${Math.min(MAX_ROWS, pairs.length)}, map shows ${pairs.length}, of ${total} pairs.</div>` : '') +
-      '<button class="btn" id="dcsv" style="margin-top:4px">CSV</button>';
+      '<button class="btn" id="dcsv" style="margin-top:8px">Download this list (CSV)</button>';
     $('dout').innerHTML = h;
     $('dout').querySelectorAll('tr[data-i]').forEach(tr => {
       const p = pairs[+tr.dataset.i], cb = tr.querySelector('input');
@@ -872,7 +894,7 @@ map.on('load', async () => {
     const n = new Map(); kmlPts.forEach(p => onCurves(p).forEach(o => n.set(o.ch, (n.get(o.ch) || 0) + 1)));
     getCurves().forEach(ch => ch.n = n.get(ch) || 0);
     const top = [...n].filter(x => x[1] > 1).sort((a, b) => b[1] - a[1] || b[0].len - a[0].len), was = $('dcurve').value;
-    $('dcurve').innerHTML = '<option value="">All curves</option>' + top.slice(0, 50).map(([ch, k]) =>
+    $('dcurve').innerHTML = '<option value="">All lines</option>' + top.slice(0, 50).map(([ch, k]) =>
       `<option value="${ch.i}">${esc(ch.name)} (${fmt(ch.len)}, ${k} points)</option>`).join('');
     if (top.slice(0, 50).some(x => String(x[0].i) === was)) $('dcurve').value = was;
     return top.length;
@@ -882,7 +904,7 @@ map.on('load', async () => {
   if (!data.features.some(f => f.properties.kind === 'line')) $('dmode').options[1].disabled = true;
   else if (kmlPts.length && listCurves()) { $('dmode').value = 'curve'; $('cbox').style.display = ''; }   // points on a curve: measure along it
   function pSet(on) {
-    picking = on; $('sbtn').classList.toggle('on', on); $('sbtn').textContent = on ? '✔ Done' : '📍 Select points';
+    picking = on; $('sbtn').classList.toggle('on', on); $('sbtn').textContent = on ? 'Done' : 'Select points';
     map.getContainer().classList.toggle('pick', on);
     map.getCanvas().style.cursor = on ? 'crosshair' : '';
     on ? map.doubleClickZoom.disable() : map.doubleClickZoom.enable(); selRedraw();
@@ -908,7 +930,7 @@ map.on('load', async () => {
 
   // Show coordinates under cursor
   const coord = document.createElement('div');
-  coord.style.cssText='position:absolute;bottom:4px;right:200px;background:#fffc;padding:2px 6px;font:12px monospace;border-radius:3px';
+  coord.id = 'coord';
   document.body.appendChild(coord);
   map.on('mousemove', e => coord.textContent = `${e.lngLat.lat.toFixed(6)}, ${e.lngLat.lng.toFixed(6)}`);
 });
